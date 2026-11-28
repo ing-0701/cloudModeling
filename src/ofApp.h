@@ -45,7 +45,10 @@ class ofApp : public ofBaseApp{
 
 		ofEasyCam camera;
 		ofLight light;
-		ofPlanePrimitive plane;
 		ofFbo fbo3D;
 		ofMesh mesh;
+
+		ofFbo mergedFbo;
+
+		void generateMesh();
 };
