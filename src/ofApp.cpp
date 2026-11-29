@@ -1,5 +1,9 @@
 #include "ofApp.h"
 
+#include <algorithm>
+#include <map>
+#include <utility>
+
 //--------------------------------------------------------------
 void ofApp::setup() {
 	ofLogToConsole();
@@ -305,6 +309,92 @@ void ofApp::generateMesh() {
 			addFace(b, c, d);
 		}
 	}
+
+	// ここまでが表面
+	// 裏面を作る前に表の頂点と面の数を記録
+	const int frontVertexCount = static_cast<int>(mesh.getNumVertices());
+	const std::size_t frontTriangleCount = mesh.getNumIndices() / 3;
+
+	// 表面の頂点を複製して裏面を作る
+	// 表の頂点iに対応する裏の頂点は i + frontVertexCount。
+	for (int i = 0; i < frontVertexCount; ++i) {
+		glm::vec3 position = mesh.getVertex(i);
+		position.z = -position.z;
+
+		mesh.addVertex(position);
+		mesh.addNormal(glm::vec3(0.0f));
+	}
+
+	// 辺の使用回数と、ベクトルを保存する。
+	// 辺が面の内部にあるか輪郭にあるかを判断するため
+	// 二回使われていたなら二枚の面に挟まれているので輪郭じゃない
+	struct EdgeInfo {
+		int from = 0;
+		int to = 0;
+		int count = 0;
+	};
+
+	std::map<std::pair<int, int>, EdgeInfo> edges;
+
+	auto countEdge = [&](int from, int to) {
+		// A→BとB→Aを同じ辺として数える
+		const auto key = std::make_pair(
+			std::min(from, to),
+			std::max(from, to));
+
+		auto & edge = edges[key];
+
+		if (edge.count == 0) {
+			edge.from = from;
+			edge.to = to;
+		}
+
+		++edge.count;
+	};
+
+	// 表面の三角形を調べながら、裏面の三角形を追加する
+	for (std::size_t i = 0; i < frontTriangleCount; ++i) {
+		const int a = static_cast<int>(mesh.getIndex(i * 3));
+		const int b = static_cast<int>(mesh.getIndex(i * 3 + 1));
+		const int c = static_cast<int>(mesh.getIndex(i * 3 + 2));
+
+		countEdge(a, b);
+		countEdge(b, c);
+		countEdge(c, a);
+
+		// 頂点の順序を逆にして、裏側へ法線を向ける
+		addFace(
+			a + frontVertexCount,
+			c + frontVertexCount,
+			b + frontVertexCount);
+	}
+
+	// 1枚の三角形しか使ってない(countが1の)辺が、表面の境界(輪郭)
+	std::size_t boundaryEdgeCount = 0;
+
+	for (const auto& entry : edges) {
+		const auto & edge = entry.second;
+
+		if (edge.count != 1) {
+			continue;
+		}
+
+		const int a = edge.from;
+		const int b = edge.to;
+		const int backA = a + frontVertexCount;
+		const int backB = b + frontVertexCount;
+
+		// 表裏それぞれの境界線の四頂点を、2枚の三角形でつなぐ
+		addFace(a, backA, b);
+		addFace(b, backA, backB);
+
+		++boundaryEdgeCount;
+	}
+
+	ofLogNotice("cloudModeling")
+		<< "Surface triangles: " << frontTriangleCount
+		<< ", boundary edges: " << boundaryEdgeCount
+		<< ", side triangles: " << boundaryEdgeCount * 2;
 
 	// 法線を単位ベクトルに
 	for (std::size_t i = 0; i < mesh.getNumVertices(); ++i) {
