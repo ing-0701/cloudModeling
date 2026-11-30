@@ -2,6 +2,7 @@
 
 #include "ofMain.h"
 #include "PaintEditor.h"
+#include "ofxGui.h"
 
 #include <memory>
 #include <vector>
@@ -50,6 +51,7 @@ class ofApp : public ofBaseApp{
 		int cameraDragButton = -1;
 		ofLight light;
 		ofFbo fbo3D;
+		ofxFloatSlider overlayOpacity;
 		ofMesh mesh;
 
 		// CPU状の密度場

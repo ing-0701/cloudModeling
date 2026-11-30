@@ -27,7 +27,11 @@ void ofApp::setup() {
 
 	// UIの配置はcloudModeling側で指定する。
 	const float uiX = editor.paint.canvasWidth + 8.0f;
-	const float uiWidth = 170.0f;
+	const float backgroundWidth = 140.0f;
+
+	// キャンバスに重ねる3D表示の不透明度。
+	overlayOpacity.setup("3D overlay", 0.0f, 0.0f, 1.0f, 256.0f, 20.0f);
+	overlayOpacity.setPosition(uiX, 500.0f);
 
 	paintcoreui::PaintEditorLayout layout;
 
@@ -37,15 +41,15 @@ void ofApp::setup() {
 	// カラーピッカーとHueスライダーの下。
 	layout.brushPanelPosition = { uiX, 324.0f };
 
-	// Brushパネルの下。
+	// 不透明度スライダーの下。
 	// 追加・削除ボタンと、その下の一覧をまとめて配置する。
 	layout.layerAreaPosition = {
 		uiX,
-		500.0f
+		overlayOpacity.getPosition().y + overlayOpacity.getHeight() + 12.0f
 	};
-	// 背景ピッカー展開時の下端を998pxに収める。
+	// 背景ピッカー展開時も高さ900pxのウィンドウ内に収める。
 	layout.visibleLayerRows = 3;
-	layout.backgroundWidth = uiWidth;
+	layout.backgroundWidth = backgroundWidth;
 
 	// レイヤー操作ボタン68px + 一覧(1行24px)の下に16px空ける。
 	layout.backgroundButtonPosition = {
@@ -148,9 +152,17 @@ void ofApp::draw() {
 	ofPushStyle();
 	ofSetColor(255);
 	fbo3D.draw(0, canvasSettings.height, canvasSettings.width, canvasSettings.height);
+
+	// 同じ3D画像をキャンバス上にも重ねる（ペイント画像には含めない）。
+	if (overlayOpacity > 0.0f) {
+		ofEnableAlphaBlending();
+		ofSetColor(255, 255, 255, 255.0f * static_cast<float>(overlayOpacity));
+		fbo3D.draw(0, 0, canvasSettings.width, canvasSettings.height);
+	}
 	ofPopStyle();
 
 	drawViewGizmo();
+	overlayOpacity.draw();
 }
 
 //--------------------------------------------------------------
