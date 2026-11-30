@@ -69,7 +69,7 @@ void ofApp::setup() {
 
 	// ここまでがペイントソフト
 
-	camera.setPosition(0, 0, 600);
+	camera.setDistance(initialCameraDistance);
 	camera.setControlArea(ofRectangle(
 		0, canvasSettings.height,
 		canvasSettings.width, canvasSettings.height));
@@ -149,11 +149,26 @@ void ofApp::draw() {
 	ofSetColor(255);
 	fbo3D.draw(0, canvasSettings.height, canvasSettings.width, canvasSettings.height);
 	ofPopStyle();
+
+	drawViewGizmo();
 }
 
 //--------------------------------------------------------------
 void ofApp::keyPressed(int key) {
 	const bool ctrl = ofGetKeyPressed(OF_KEY_CONTROL);
+	const int axis = (key == 'x' || key == 'X') ? 0
+		: (key == 'y' || key == 'Y') ? 1
+		: (key == 'z' || key == 'Z') ? 2 : -1;
+
+	if (!ctrl && !ofGetKeyPressed(OF_KEY_ALT) && axis >= 0) {
+		// キーを押し続けたときのリピートで表裏が連続反転しないようにする。
+		if (!axisKeyDown[axis]) {
+			axisKeyDown[axis] = true;
+			snapCameraToAxis(axis);
+		}
+		return;
+	}
+
 	const bool isM = key == 'm' || key == 'M' || key == 13;
 	const bool isV = key == 'v' || key == 'V' || key == 22;
 
@@ -179,6 +194,41 @@ void ofApp::keyPressed(int key) {
 
 //--------------------------------------------------------------
 void ofApp::keyReleased(int key) {
+	if (key == 'x' || key == 'X') axisKeyDown[0] = false;
+	if (key == 'y' || key == 'Y') axisKeyDown[1] = false;
+	if (key == 'z' || key == 'Z') axisKeyDown[2] = false;
+}
+
+//--------------------------------------------------------------
+void ofApp::snapCameraToAxis(int axis) {
+	glm::vec3 direction(0.0f);
+	direction[axis] = 1.0f;
+
+	const glm::vec3 offset = camera.getGlobalPosition()
+		- camera.getTarget().getGlobalPosition();
+	const glm::vec3 target(0.0f);
+	const float currentDistance = glm::length(offset);
+	const float distance = initialCameraDistance;
+
+	// 実際の位置と向きから判定するため、マウスで回した後も正しく切り替わる。
+	if (currentDistance > 0.0f
+		&& glm::dot(offset / currentDistance, direction) > 0.9999f
+		&& glm::dot(camera.getZAxis(), direction) > 0.9999f) {
+		direction = -direction;
+	}
+
+	// 慣性・移動・拡大縮小をリセットし、原点を等倍の平行投影で見る。
+	camera.reset();
+	camera.setScale(1.0f);
+	camera.setTarget(target);
+	camera.setPosition(target + direction * distance);
+
+	const glm::vec3 up = axis == 1
+		? glm::vec3(0, 0, -direction.y)
+		: glm::vec3(0, 1, 0);
+	camera.lookAt(target, up);
+	camera.setDistance(distance);
+	camera.enableOrtho();
 }
 
 //--------------------------------------------------------------
@@ -187,11 +237,20 @@ void ofApp::mouseMoved(int x, int y) {
 
 //--------------------------------------------------------------
 void ofApp::mouseDragged(int x, int y, int button) {
+	if (button == cameraDragButton && camera.getOrtho()) {
+		// 3D領域で始まったドラッグだけ、通常の透視投影へ戻す。
+		camera.disableOrtho();
+		camera.setScale(1.0f);
+	}
 	editor.mouseDragged(x, y, button);
 }
 
 //--------------------------------------------------------------
 void ofApp::mousePressed(int x, int y, int button) {
+	if (camera.getControlArea().inside(x, y)) {
+		cameraDragButton = button;
+	}
+
 	if (button != OF_MOUSE_BUTTON_LEFT
 		|| editor.paint.isDrawing()) {
 		return;
@@ -211,6 +270,9 @@ void ofApp::mousePressed(int x, int y, int button) {
 
 //--------------------------------------------------------------
 void ofApp::mouseReleased(int x, int y, int button) {
+	if (button == cameraDragButton) {
+		cameraDragButton = -1;
+	}
 	editor.mouseReleased(x, y, button);
 }
 
@@ -246,6 +308,27 @@ void ofApp::exit() {
 		glDeleteTextures(1, &volumeTexture);
 		volumeTexture = 0;
 	}
+}
+
+//--------------------------------------------------------------
+void ofApp::drawViewGizmo() {
+	ofPushMatrix();
+	ofPushStyle();
+
+	// 3D表示領域の右上
+	ofTranslate(
+		canvasSettings.width - 60,
+		canvasSettings.height + 60);
+
+	ofScale(1, -1, 1);
+	ofMultMatrix(glm::mat4_cast(
+		glm::inverse(camera.getGlobalOrientation())));
+
+	ofSetLineWidth(3);
+	ofDrawAxis(40);
+
+	ofPopStyle();
+	ofPopMatrix();
 }
 
 //--------------------------------------------------------------

@@ -45,7 +45,9 @@ class ofApp : public ofBaseApp{
 		// 縦横比とか参考にするために
 		const paintcore::PaintSettings & canvasSettings = editor.paint.getSettings();
 
+		static constexpr float initialCameraDistance = 600.0f;
 		ofEasyCam camera;
+		int cameraDragButton = -1;
 		ofLight light;
 		ofFbo fbo3D;
 		ofMesh mesh;
@@ -73,10 +75,14 @@ class ofApp : public ofBaseApp{
 		bool volumeReady = false;
 		bool showVolume = false;
 
+		void drawViewGizmo();
+		void snapCameraToAxis(int axis);
+		bool axisKeyDown[3] = { false, false, false };
+
+		void generateMesh();
+
 		void generateVolume();
 		void drawVolume();
 
 		ofFbo mergedFbo;
-
-		void generateMesh();
 };
