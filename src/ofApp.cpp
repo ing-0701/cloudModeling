@@ -87,6 +87,11 @@ void ofApp::setup() {
 		canvasSettings.width,
 		canvasSettings.height,
 		GL_RGBA32F);
+
+	if (!volumeShader.load("shaders/volume")) {
+		ofLogError("cloudModeling")
+			<< "Failed to load volume shaders.";
+	}
 }
 
 //--------------------------------------------------------------
@@ -115,25 +120,30 @@ void ofApp::draw() {
 	fbo3D.begin();
 	ofPushStyle();
 
-	ofClear(0, 0, 0, 0);
+	ofClear(editor.paint.getBackground() * 0.8f);
 
 	camera.begin(
 		ofRectangle(0, 0, canvasSettings.width, canvasSettings.height));
-	ofEnableDepthTest();
-	ofEnableLighting();
-	light.enable();
 
-	ofSetColor(220);
-	mesh.drawFaces();
+	if (showVolume) {
+		drawVolume();
+	} else {
+		ofEnableDepthTest();
+		ofEnableLighting();
+		light.enable();
 
-	light.disable();
-	ofDisableLighting();
-	ofDisableDepthTest();
+		ofSetColor(220);
+		mesh.drawFaces();
+
+		light.disable();
+		ofDisableLighting();
+		ofDisableDepthTest();
+	}
+
 	camera.end();
 
 	ofPopStyle();
 	fbo3D.end();
-
 
 	ofPushStyle();
 	ofSetColor(255);
@@ -143,14 +153,24 @@ void ofApp::draw() {
 
 //--------------------------------------------------------------
 void ofApp::keyPressed(int key) {
+	const bool ctrl = ofGetKeyPressed(OF_KEY_CONTROL);
 	const bool isM = key == 'm' || key == 'M' || key == 13;
+	const bool isV = key == 'v' || key == 'V' || key == 22;
 
-	if (ofGetKeyPressed(OF_KEY_CONTROL) && isM) {
-		if (!editor.paint.isDrawing()) {
-			generateMesh();
-		} else {
-			ofLogWarning("cloudModeling") << "Mesh generation skipped: stroke in progress.";
+	if (ctrl && (isM || isV)) {
+		if (editor.paint.isDrawing()) {
+			ofLogWarning("cloudModeling")
+				<< "Generation skipped: stroke in progress.";
+			return;
 		}
+
+		if (isM) {
+			generateMesh();
+			showVolume = false;
+		} else {
+			generateVolume();
+		}
+
 		return;
 	}
 
@@ -221,6 +241,14 @@ void ofApp::mouseScrolled(
 }
 
 //--------------------------------------------------------------
+void ofApp::exit() {
+	if (volumeTexture != 0) {
+		glDeleteTextures(1, &volumeTexture);
+		volumeTexture = 0;
+	}
+}
+
+//--------------------------------------------------------------
 void ofApp::generateMesh() {
 	ofLogNotice("cloudModeling") << "generating now...";
 	const auto startedAt = ofGetElapsedTimeMillis();
@@ -237,8 +265,6 @@ void ofApp::generateMesh() {
 
 	ofPopStyle();
 	mergedFbo.end();
-
-
 
 	ofFloatPixels pixels;
 	mergedFbo.readToPixels(pixels);
@@ -272,7 +298,7 @@ void ofApp::generateMesh() {
 			const float px = static_cast<float>(x) / (width - 1) * width - width * 0.5f;
 			const float py = -static_cast<float>(y) / (height - 1) * height + height * 0.5f;
 
-			mesh.addVertex(glm::vec3(px, py, maxHeight * alpha));
+			mesh.addVertex(glm::vec3(px, py, maxHeight * alpha * alpha));
 
 			mesh.addNormal(glm::vec3(0.0f));
 		}
@@ -372,7 +398,7 @@ void ofApp::generateMesh() {
 	// 1枚の三角形しか使ってない(countが1の)辺が、表面の境界(輪郭)
 	std::size_t boundaryEdgeCount = 0;
 
-	for (const auto& entry : edges) {
+	for (const auto & entry : edges) {
 		const auto & edge = entry.second;
 
 		if (edge.count != 1) {
@@ -415,4 +441,277 @@ void ofApp::generateMesh() {
 		ofLogWarning("cloudModeling")
 			<< "No faces generated: the canvas is transparent or opaque pixels do not form triangles.";
 	}
+}
+
+//--------------------------------------------------------------
+void ofApp::generateVolume() {
+	ofLogNotice("cloudModeling") << "generating volume now ...";
+	const auto startedAt = ofGetElapsedTimeMillis();
+
+	if (!volumeShader.isLoaded()) {
+		ofLogError("cloudModeling")
+			<< "Volume generation failed: shader is not loaded.";
+		return;
+	}
+
+	const int width = canvasSettings.width;
+	const int height = canvasSettings.height;
+
+	if (width < 2 || height < 2 || !mergedFbo.isAllocated()) {
+		ofLogError("cloudModeling")
+			<< "Volume generation failed: invalid canvas or merge FBO.";
+		return;
+	}
+
+	// generateMesh()と同じ方法で、背景を含めず合成する
+	mergedFbo.begin();
+	ofPushStyle();
+
+	ofClear(0, 0, 0, 0);
+	editor.paint.drawCanvas(false);
+
+	ofPopStyle();
+	mergedFbo.end();
+
+	ofFloatPixels pixels;
+	mergedFbo.readToPixels(pixels);
+
+	if (!pixels.isAllocated()
+		|| pixels.getWidth() != width
+		|| pixels.getHeight() != height
+		|| pixels.getNumChannels() != 4) {
+		ofLogError("cloudModeling")
+			<< "Volume generation failed: invalid RGBA image.";
+		return;
+	}
+
+	volumeWidth = width;
+	volumeHeight = height;
+
+	// この環境のGPUやOpenGLドライバが対応している3Dテクスチャの最大解像度を取得
+	GLint maxTextureSize = 0;
+	glGetIntegerv(GL_MAX_3D_TEXTURE_SIZE, &maxTextureSize);
+	// 最大解像度を超えていないかの確認
+	if (volumeWidth > maxTextureSize
+		|| volumeHeight > maxTextureSize
+		|| volumeDepth > maxTextureSize) {
+		ofLogError("cloudModeling")
+			<< "Volume generation failed: 3D texture is too large.";
+		return;
+	}
+
+	volumeReady = false;
+
+	const std::size_t voxelCount = static_cast<std::size_t>(volumeWidth) * volumeHeight * volumeDepth;
+
+	// x * y * z個の密度の配列を0.0fで初期化
+	volumeDensity.assign(voxelCount, 0.0f);
+
+	const float depthSize = volumeMaxHeight * 2.0f;
+	std::size_t insideCount = 0;
+
+	// x, yごとの透明度を出して、zの範囲を確認し、メッシュに収まる部分の密度を1にする
+	for (int y = 0; y < volumeHeight; ++y) {
+		// ボクセル中心に対応する画像の行
+		// ボリュームのYは下から上、画像は上から下
+		// 計算の詳細はxの計算を参照されたし
+		const int imageY = height - 1 - std::min(height - 1, static_cast<int>((y + 0.5f) / volumeHeight * height));
+
+		for (int x = 0; x < volumeWidth; ++x) {
+			// x(該当ボクセル)に+0.5をし、ボクセルの中心座標を求める
+			// ボクセルの幅で割って正規化したあとで画像の幅をかけ、xが画像のx座標で言うとどこかを算出する
+			const int imageX = std::min(width - 1, static_cast<int>((x + 0.5f) / volumeWidth * width));
+
+			const float alpha = ofClamp(
+				pixels.getColor(imageX, imageY).a,
+				0.0f, 1.0f);
+
+			if (alpha <= 0.0f) {
+				continue;
+			}
+
+			// そのx, yにおけるzの範囲の上限
+			const float halfThickness = volumeMaxHeight * alpha * alpha;
+
+			for (int z = 0; z < volumeDepth; ++z) {
+				// 今回のzは0～depthSize(volumeMaxHeight * 2)
+				// z幅の中心がz=volumeMazHeight
+				// よって、-volumeHeightにすることでzが-volumeHeight～volumeHeight(中心が0)に直せる
+				const float worldZ = -volumeMaxHeight + (z + 0.5f) / volumeDepth * depthSize;
+
+				if (std::abs(worldZ) > halfThickness) {
+					continue;
+				}
+
+				const std::size_t index = (static_cast<std::size_t>(z) * volumeHeight + y) * volumeWidth + x;
+
+				volumeDensity[index] = 1.0f;
+				++insideCount;
+			}
+		}
+	}
+
+	// レイのサンプリング間隔
+	// ボクセルの辺の中で最も短いものの半分を、基本のサンプリング間隔にする
+	volumeStep = 0.5f * std::min({ static_cast<float>(width) / volumeWidth, static_cast<float>(height) / volumeHeight, depthSize / volumeDepth });
+
+	// OpenGLにはテクスチャユニットという窓口のような概念がある
+	// テクスチャユニットにはテクスチャがバインドできる(そのテクスチャの編集窓口開通)
+	// 基本的にテクスチャはテクスチャユニットにバインドして編集する
+	// 現在のテクスチャユニットの状態を保存する
+
+	// 以前のアクティブなユニットの保存
+	GLint previousActiveTexture = 0;
+	// 今回使うユニットが現在バインドしているテクスチャの保存
+	GLint previousTexture = 0;
+
+	glGetIntegerv(GL_ACTIVE_TEXTURE, &previousActiveTexture);
+	glActiveTexture(GL_TEXTURE0);
+	glGetIntegerv(GL_TEXTURE_BINDING_3D, &previousTexture);
+
+	if (volumeTexture == 0) {
+		// テクスチャID割り当て
+		glGenTextures(1, &volumeTexture);
+	}
+
+	// glActiveTexture(GL_TEXTURE0);によってアクティブになったTEXTURE0に今回のテクスチャをバインド
+	glBindTexture(GL_TEXTURE_3D, volumeTexture);
+
+	// まずは補完せず、0または1の密度をそのまま参照する
+	glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
+
+	glTexImage3D(
+		GL_TEXTURE_3D,
+		0,
+		GL_LUMINANCE32F_ARB,
+		volumeWidth,
+		volumeHeight,
+		volumeDepth,
+		0,
+		GL_LUMINANCE,
+		GL_FLOAT,
+		volumeDensity.data());
+
+	// 3Dテクスチャのwidthを記録
+	// ちゃんとテクスチャが生成されたかを確認するために使う
+	GLint uploadedWidth = 0;
+	glGetTexLevelParameteriv(
+		GL_TEXTURE_3D, 0, GL_TEXTURE_WIDTH, &uploadedWidth);
+
+	glBindTexture(GL_TEXTURE_3D, previousTexture);
+	glActiveTexture(previousActiveTexture);
+
+	// ここでちゃんとテクスチャが生成されたかを確認する
+	if (uploadedWidth != volumeWidth) {
+		ofLogError("cloudModeling")
+			<< "Volume generation failed: texture upload failed.";
+		return;
+	}
+
+	volumeReady = true;
+	showVolume = true;
+
+	ofLogNotice("cloudModeling")
+		<< "Volume generation complete: "
+		<< volumeWidth << " x "
+		<< volumeHeight << " x "
+		<< volumeDepth << ", "
+		<< insideCount << " occupied voxels, "
+		<< ofGetElapsedTimeMillis() - startedAt << " ms.";
+
+	if (insideCount == 0) {
+		ofLogWarning("cloudModeling")
+			<< "No occupied voxels. The image is empty or too thin "
+			<< "for the current voxel resolution.";
+	}
+}
+
+//--------------------------------------------------------------
+void ofApp::drawVolume() {
+	if (!volumeReady || !volumeShader.isLoaded()) {
+		return;
+	}
+
+	// camera.begin()後の実際の行列を使う。
+	// FBO描画に伴う向きの補正も含まれる。
+	const auto renderer = ofGetGLRenderer();
+	// 現在の射影行列(ビュー空間をクリップ空間に変換するための行列)を取得
+	const glm::mat4 projection = renderer->getCurrentMatrix(OF_MATRIX_PROJECTION);
+	// 現在のビュー行列(ワールド空間からビュー空間に変換するための行列)を取得
+	const glm::mat4 view = renderer->getCurrentMatrix(OF_MATRIX_MODELVIEW);
+	// 上記2つをかけたものの逆行列
+	const glm::mat4 inverseViewProjection = glm::inverse(projection * view);
+
+	// 以下五行はgenerateVolume()と同じ現状保存処理
+	GLint previousActiveTexture = 0;
+	GLint previousTexture = 0;
+	glGetIntegerv(GL_ACTIVE_TEXTURE, &previousActiveTexture);
+	glActiveTexture(GL_TEXTURE0);
+	glGetIntegerv(GL_TEXTURE_BINDING_3D, &previousTexture);
+
+	ofPushStyle();
+	// 既存のオブジェクトの深度に影響されてダミー矩形が破棄されないように
+	ofDisableDepthTest();
+	ofDisableLighting();
+	ofDisableAlphaBlending();
+	ofFill();
+	ofSetRectMode(OF_RECTMODE_CORNER);
+	ofSetColor(255);
+
+	const ofFloatColor background(editor.paint.getBackground());
+
+	volumeShader.begin();
+
+	// 使用するテクスチャとそのユニットの番号を送信
+	// .fragにユニット0にバインドされているテクスチャを参照させる
+	volumeShader.setUniformTexture(
+		"densityTexture",
+		GL_TEXTURE_3D,
+		volumeTexture,
+		0);
+
+	// 逆関数を送信
+	// 4*4の浮動小数点行列
+	volumeShader.setUniformMatrix4f(
+		"inverseViewProjection",
+		inverseViewProjection);
+
+	// 密度場が存在する範囲
+	volumeShader.setUniform3f(
+		"boxMin",
+		-canvasSettings.width * 0.5f,
+		-canvasSettings.height * 0.5f,
+		-volumeMaxHeight);
+
+	volumeShader.setUniform3f(
+		"boxMax",
+		canvasSettings.width * 0.5f,
+		canvasSettings.height * 0.5f,
+		volumeMaxHeight);
+
+	// レイのサンプリング間隔
+	volumeShader.setUniform1f("stepSize", volumeStep);
+	// 光の減衰の強さ
+	volumeShader.setUniform1f("extinction", volumeExtinction);
+
+	volumeShader.setUniform3f(
+		"backgroundColor",
+		background.r * 0.8f,
+		background.g * 0.8f,
+		background.b * 0.8f);
+
+	// 頂点シェーダーが、この矩形を画面全体へ描く。
+	ofDrawRectangle(-1.0f, -1.0f, 2.0f, 2.0f);
+
+	volumeShader.end();
+
+	glActiveTexture(GL_TEXTURE0);
+	glBindTexture(GL_TEXTURE_3D, previousTexture);
+	glActiveTexture(previousActiveTexture);
+
+	ofPopStyle();
 }

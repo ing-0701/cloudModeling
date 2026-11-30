@@ -4,6 +4,7 @@
 #include "PaintEditor.h"
 
 #include <memory>
+#include <vector>
 
 class ofApp : public ofBaseApp{
 
@@ -25,6 +26,7 @@ class ofApp : public ofBaseApp{
 		void gotMessage(ofMessage msg);
 
 		void mouseScrolled(int x, int y, float scrollX, float scrollY);
+		void exit();
 
 	private:
 		paintcoreui::PaintEditor editor {
@@ -47,6 +49,32 @@ class ofApp : public ofBaseApp{
 		ofLight light;
 		ofFbo fbo3D;
 		ofMesh mesh;
+
+		// CPU状の密度場
+		// X方向が最も早く変化する並び
+		std::vector<float> volumeDensity;
+
+		int volumeWidth = 0;
+		int volumeHeight = 0;
+		int volumeDepth = 64;
+
+		float volumeMaxHeight = 100.0f;
+		float volumeStep = 1.0f;
+
+		// 密度1の空間を通過するときの減衰の強さ
+		// 大きいほど白く不透明
+		float volumeExtinction = 0.02f;
+
+		// テクスチャID
+		// 実態はOpenGLが管理
+		GLuint volumeTexture = 0;
+		ofShader volumeShader;
+
+		bool volumeReady = false;
+		bool showVolume = false;
+
+		void generateVolume();
+		void drawVolume();
 
 		ofFbo mergedFbo;
 
