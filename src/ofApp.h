@@ -60,14 +60,14 @@ class ofApp : public ofBaseApp{
 
 		int volumeWidth = 0;
 		int volumeHeight = 0;
-		int volumeDepth = 64;
+		int volumeDepth = 600;
 
 		float volumeMaxHeight = 100.0f;
 		float volumeStep = 1.0f;
 
 		// 密度1の空間を通過するときの減衰の強さ
 		// 大きいほど白く不透明
-		float volumeExtinction = 0.02f;
+		float volumeExtinction = 0.01f;
 
 		// テクスチャID
 		// 実態はOpenGLが管理
@@ -83,7 +83,7 @@ class ofApp : public ofBaseApp{
 
 		void generateMesh();
 
-		void generateVolume();
+		void generateVolume(bool useOpacity);
 		void drawVolume();
 
 		ofFbo mergedFbo;

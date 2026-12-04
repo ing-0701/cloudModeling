@@ -168,6 +168,7 @@ void ofApp::draw() {
 //--------------------------------------------------------------
 void ofApp::keyPressed(int key) {
 	const bool ctrl = ofGetKeyPressed(OF_KEY_CONTROL);
+	const bool shift = ofGetKeyPressed(OF_KEY_SHIFT);
 	const int axis = (key == 'x' || key == 'X') ? 0
 		: (key == 'y' || key == 'Y') ? 1
 		: (key == 'z' || key == 'Z') ? 2 : -1;
@@ -191,11 +192,13 @@ void ofApp::keyPressed(int key) {
 			return;
 		}
 
-		if (isM) {
-			generateMesh();
+		if (isV && shift) {
+			generateVolume(true); // Ctrl+Shift+V
+		} else if (isM) {
+			generateMesh(); // Ctrl+M
 			showVolume = false;
 		} else {
-			generateVolume();
+			generateVolume(false); // Ctrl+V
 		}
 
 		return;
@@ -646,9 +649,11 @@ void ofApp::generateMesh() {
 }
 
 //--------------------------------------------------------------
-void ofApp::generateVolume() {
-	ofLogNotice("cloudModeling") << "generating volume now ...";
-	const auto startedAt = ofGetElapsedTimeMillis();
+void ofApp::generateVolume(bool useOpacity) {
+	ofLogNotice("cloudModeling")
+		<< (useOpacity
+				   ? "Generating volume: silhouette + opacity."
+				   : "Generating volume: silhouette only.");
 
 	if (!volumeShader.isLoaded()) {
 		ofLogError("cloudModeling")
@@ -659,31 +664,38 @@ void ofApp::generateVolume() {
 	const int width = canvasSettings.width;
 	const int height = canvasSettings.height;
 
-	if (width < 2 || height < 2 || !mergedFbo.isAllocated()) {
-		ofLogError("cloudModeling")
-			<< "Volume generation failed: invalid canvas or merge FBO.";
+	if (width < 2 || height < 2) {
+		ofLogError("cloudModeling") << "Volume generation failed: invalid canvas size.";
 		return;
 	}
 
-	// generateMesh()と同じ方法で、背景を含めず合成する
-	mergedFbo.begin();
-	ofPushStyle();
+	auto & paint = editor.paint;
+	constexpr int frontLayerId = 1; // +Zから見た図
+	constexpr int sideLayerId = 2; // +Xから見た図
 
-	ofClear(0, 0, 0, 0);
-	editor.paint.drawCanvas(false);
+	auto readLayer = [&](int layerId, ofFloatPixels & pixels) {
+		if (paint.findLayerIndex(layerId) < 0) {
+			return false;
+		}
 
-	ofPopStyle();
-	mergedFbo.end();
+		const auto & canvas = paint.getLayer(layerId).canvas;
+		if (!canvas.isAllocated()) {
+			return false;
+		}
 
-	ofFloatPixels pixels;
-	mergedFbo.readToPixels(pixels);
+		canvas.readToPixels(pixels);
+		return pixels.isAllocated()
+			&& pixels.getWidth() == width
+			&& pixels.getHeight() == height
+			&& pixels.getNumChannels() == 4;
+	};
 
-	if (!pixels.isAllocated()
-		|| pixels.getWidth() != width
-		|| pixels.getHeight() != height
-		|| pixels.getNumChannels() != 4) {
+	ofFloatPixels frontPixels;
+	ofFloatPixels sidePixels;
+	if (!readLayer(frontLayerId, frontPixels)
+		|| !readLayer(sideLayerId, sidePixels)) {
 		ofLogError("cloudModeling")
-			<< "Volume generation failed: invalid RGBA image.";
+			<< "Volume generation requires both Layer1 and Layer2.";
 		return;
 	}
 
@@ -709,45 +721,87 @@ void ofApp::generateVolume() {
 	// x * y * z個の密度の配列を0.0fで初期化
 	volumeDensity.assign(voxelCount, 0.0f);
 
-	const float depthSize = volumeMaxHeight * 2.0f;
+	const float depthSize = static_cast<float>(width);
 	std::size_t insideCount = 0;
 
-	// x, yごとの透明度を出して、zの範囲を確認し、メッシュに収まる部分の密度を1にする
+	struct RowSpan {
+		int first;
+		int end; // 最後に描かれた画素の右端
+	};
+
+	auto findRowSpan = [width](const ofFloatPixels & pixels, int imageY) {
+		int first = 0;
+		while (first < width && pixels.getColor(first, imageY).a <= 0.0f) {
+			++first;
+		}
+
+		int end = width;
+		while (end > first && pixels.getColor(end - 1, imageY).a <= 0.0f) {
+			--end;
+		}
+
+		return RowSpan { first, end };
+	};
+
+	std::vector<float> frontAlpha(volumeWidth);
+
 	for (int y = 0; y < volumeHeight; ++y) {
-		// ボクセル中心に対応する画像の行
-		// ボリュームのYは下から上、画像は上から下
-		// 計算の詳細はxの計算を参照されたし
-		const int imageY = height - 1 - std::min(height - 1, static_cast<int>((y + 0.5f) / volumeHeight * height));
+		const int imageY = height - 1 - y;
 
-		for (int x = 0; x < volumeWidth; ++x) {
-			// x(該当ボクセル)に+0.5をし、ボクセルの中心座標を求める
-			// ボクセルの幅で割って正規化したあとで画像の幅をかけ、xが画像のx座標で言うとどこかを算出する
-			const int imageX = std::min(width - 1, static_cast<int>((x + 0.5f) / volumeWidth * width));
+		float frontCenter = 0.0f;
+		float frontHalfWidth = 0.0f;
+		float sideCenter = 0.0f;
+		float sideHalfWidth = 0.0f;
 
-			const float alpha = ofClamp(
-				pixels.getColor(imageX, imageY).a,
-				0.0f, 1.0f);
-
-			if (alpha <= 0.0f) {
+		if (useOpacity) {
+			const auto frontSpan = findRowSpan(frontPixels, imageY);
+			const auto sideSpan = findRowSpan(sidePixels, imageY);
+			if (frontSpan.first == frontSpan.end || sideSpan.first == sideSpan.end) {
 				continue;
 			}
 
-			// そのx, yにおけるzの範囲の上限
-			const float halfThickness = volumeMaxHeight * alpha * alpha;
+			frontCenter = (frontSpan.first + frontSpan.end) * 0.5f;
+			frontHalfWidth = (frontSpan.end - frontSpan.first) * 0.5f;
+			sideCenter = (sideSpan.first + sideSpan.end) * 0.5f;
+			sideHalfWidth = (sideSpan.end - sideSpan.first) * 0.5f;
+		}
 
-			for (int z = 0; z < volumeDepth; ++z) {
-				// 今回のzは0～depthSize(volumeMaxHeight * 2)
-				// z幅の中心がz=volumeMazHeight
-				// よって、-volumeHeightにすることでzが-volumeHeight～volumeHeight(中心が0)に直せる
-				const float worldZ = -volumeMaxHeight + (z + 0.5f) / volumeDepth * depthSize;
+		for (int x = 0; x < volumeWidth; ++x) {
+			frontAlpha[x] = ofClamp(frontPixels.getColor(x, imageY).a, 0.0f, 1.0f);
+		}
 
-				if (std::abs(worldZ) > halfThickness) {
+		for (int z = 0; z < volumeDepth; ++z) {
+			// +Zに進むほど、Layer2の画像上では左に進む。
+			const float distanceFromRight = (z + 0.5f) * depthSize / volumeDepth;
+			const int sideX = width - 1 - static_cast<int>(distanceFromRight);
+			const float sideAlpha = ofClamp(sidePixels.getColor(sideX, imageY).a, 0.0f, 1.0f);
+			if (sideAlpha <= 0.0f) {
+				continue;
+			}
+
+			// 両方とも画像の横座標で距離を測る。単位はピクセル。
+			const float sideU = depthSize - distanceFromRight;
+			const float distanceZ = std::abs(sideU - sideCenter);
+			const float allowedHalfWidthX = frontHalfWidth * sideAlpha;
+
+			const std::size_t rowOffset = (static_cast<std::size_t>(z) * volumeHeight + y) * volumeWidth;
+
+			for (int x = 0; x < volumeWidth; ++x) {
+				const float alpha = frontAlpha[x];
+				if (alpha <= 0.0f) {
 					continue;
 				}
 
-				const std::size_t index = (static_cast<std::size_t>(z) * volumeHeight + y) * volumeWidth + x;
+				if (useOpacity) {
+					const float distanceX = std::abs((x + 0.5f) - frontCenter);
+					const float allowedHalfWidthZ = sideHalfWidth * alpha;
 
-				volumeDensity[index] = 1.0f;
+					if (distanceX > allowedHalfWidthX || distanceZ > allowedHalfWidthZ) {
+						continue;
+					}
+				}
+
+				volumeDensity[rowOffset + x] = 1.0f;
 				++insideCount;
 			}
 		}
@@ -818,12 +872,7 @@ void ofApp::generateVolume() {
 	showVolume = true;
 
 	ofLogNotice("cloudModeling")
-		<< "Volume generation complete: "
-		<< volumeWidth << " x "
-		<< volumeHeight << " x "
-		<< volumeDepth << ", "
-		<< insideCount << " occupied voxels, "
-		<< ofGetElapsedTimeMillis() - startedAt << " ms.";
+		<< "Volume generation complete: ";
 
 	if (insideCount == 0) {
 		ofLogWarning("cloudModeling")
@@ -883,17 +932,13 @@ void ofApp::drawVolume() {
 		inverseViewProjection);
 
 	// 密度場が存在する範囲
-	volumeShader.setUniform3f(
-		"boxMin",
-		-canvasSettings.width * 0.5f,
-		-canvasSettings.height * 0.5f,
-		-volumeMaxHeight);
+	const float halfWidth = canvasSettings.width * 0.5f;
+	const float halfHeight = canvasSettings.height * 0.5f;
 
 	volumeShader.setUniform3f(
-		"boxMax",
-		canvasSettings.width * 0.5f,
-		canvasSettings.height * 0.5f,
-		volumeMaxHeight);
+		"boxMin", -halfWidth, -halfHeight, -halfWidth);
+	volumeShader.setUniform3f(
+		"boxMax", halfWidth, halfHeight, halfWidth);
 
 	// レイのサンプリング間隔
 	volumeShader.setUniform1f("stepSize", volumeStep);
