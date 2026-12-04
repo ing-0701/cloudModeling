@@ -351,49 +351,160 @@ void ofApp::generateMesh() {
 	const int height = canvasSettings.height;
 	const float maxHeight = 100.0f;
 
-	// まずはレイヤーを合成した画像を生成
-	mergedFbo.begin();
-	ofPushStyle();
-
-	ofClear(0, 0, 0, 0);
-	editor.paint.drawCanvas(false);
-
-	ofPopStyle();
-	mergedFbo.end();
-
-	ofFloatPixels pixels;
-	mergedFbo.readToPixels(pixels);
-	ofLogNotice("cloudModeling")
-		<< "Merged image ready: " << width << " x " << height << ". Building mesh...";
-
-	mesh.clear();
-	mesh.setMode(OF_PRIMITIVE_TRIANGLES);
-
 	if (width < 2 || height < 2) {
 		ofLogError("cloudModeling") << "Mesh generation failed: invalid canvas size.";
 		return;
 	}
 
-	// ピクセル番号　→　メッシュ頂点番号
-	// 透明なピクセルは-1のまま
-	std::vector<int> vertexIds(width * height, -1);
+	auto & paint = editor.paint;
+	constexpr int frontLayerId = 1; // +Zから見た図
+	constexpr int sideLayerId = 2; // +Xから見た図
 
-	for (int y = 0; y < height; ++y) {
+	auto readLayer = [&](int layerId, ofFloatPixels & pixels) {
+		const auto & canvas = paint.getLayer(layerId).canvas;
+		if (!canvas.isAllocated()) {
+			return false;
+		}
+
+		canvas.readToPixels(pixels);
+		return pixels.isAllocated()
+			&& pixels.getWidth() == width
+			&& pixels.getHeight() == height
+			&& pixels.getNumChannels() == 4;
+	};
+
+	ofFloatPixels frontPixels;
+	if (paint.findLayerIndex(frontLayerId) < 0
+		|| !readLayer(frontLayerId, frontPixels)) {
+		ofLogError("cloudModeling") << "Mesh generation failed: cannot read Layer1.";
+		return;
+	}
+
+	ofFloatPixels sidePixels;
+	bool hasSideDrawing = false;
+	if (paint.findLayerIndex(sideLayerId) >= 0) {
+		if (!readLayer(sideLayerId, sidePixels)) {
+			ofLogError("cloudModeling") << "Mesh generation failed: cannot read Layer2.";
+			return;
+		}
+
+		const float * rgba = sidePixels.getData();
+		for (std::size_t i = 3; i < sidePixels.size(); i += 4) {
+			if (rgba[i] > 0.0f) {
+				hasSideDrawing = true;
+				break;
+			}
+		}
+	}
+
+	ofLogNotice("cloudModeling")
+		<< (hasSideDrawing ? "Building mesh from Layer1 and Layer2."
+						   : "Building mesh from Layer1.");
+
+	auto imageX = [width](int x) {
+		return static_cast<float>(x) / (width - 1) * width - width * 0.5f;
+	};
+
+	struct RowBounds {
+		bool hasDrawing = false;
+		float minX = 0.0f;
+		float maxX = 0.0f;
+	};
+
+	auto findRowBounds = [&](const ofFloatPixels & pixels, int y) {
+		RowBounds row;
 		for (int x = 0; x < width; ++x) {
-			const float alpha = ofClamp(pixels.getColor(x, y).a, 0.0f, 1.0f);
-
-			if (alpha <= 0.0f) {
+			if (pixels.getColor(x, y).a <= 0.0f) {
 				continue;
 			}
 
+			const float px = imageX(x);
+			if (!row.hasDrawing) {
+				row.minX = px;
+				row.hasDrawing = true;
+			}
+			row.maxX = px;
+		}
+		return row;
+	};
+
+	std::vector<RowBounds> frontRows(height);
+	std::vector<float> sideCenterZ(height, 0.0f);
+
+	if (hasSideDrawing) {
+		for (int y = 0; y < height; ++y) {
+			frontRows[y] = findRowBounds(frontPixels, y);
+
+			const auto sideRow = findRowBounds(sidePixels, y);
+			if (sideRow.hasDrawing) {
+				// Layer2の画像の右方向はワールド座標の-Z。
+				sideCenterZ[y] = -(sideRow.minX + sideRow.maxX) * 0.5f;
+			}
+		}
+	}
+
+	auto sampleFrontAlpha = [&](float worldX, int y) {
+		const float pixelX = ofClamp(
+			(worldX + width * 0.5f) / width * (width - 1),
+			0.0f,
+			static_cast<float>(width - 1));
+
+		const int x0 = static_cast<int>(pixelX);
+		const int x1 = std::min(x0 + 1, width - 1);
+		const float t = pixelX - x0;
+
+		const float a0 = frontPixels.getColor(x0, y).a;
+		const float a1 = frontPixels.getColor(x1, y).a;
+		return ofClamp(ofLerp(a0, a1, t), 0.0f, 1.0f);
+	};
+
+	mesh.clear();
+	mesh.setMode(OF_PRIMITIVE_TRIANGLES);
+
+	const auto & shapePixels = hasSideDrawing ? sidePixels : frontPixels;
+	std::vector<int> vertexIds(width * height, -1);
+	std::vector<glm::vec3> backPositions;
+
+	for (int y = 0; y < height; ++y) {
+		const auto & row = frontRows[y];
+		if (hasSideDrawing && !row.hasDrawing) {
+			continue;
+		}
+
+		const float py = height * 0.5f - static_cast<float>(y) / (height - 1) * height;
+		const float centerX = (row.minX + row.maxX) * 0.5f;
+		const float halfWidth = (row.maxX - row.minX) * 0.5f;
+
+		for (int x = 0; x < width; ++x) {
+			const float alpha = ofClamp(shapePixels.getColor(x, y).a, 0.0f, 1.0f);
+			if (alpha <= 0.0f) {
+				continue; // 透明な場所には表裏とも頂点を作らない。
+			}
+
+			const float u = imageX(x);
 			vertexIds[y * width + x] = static_cast<int>(mesh.getNumVertices());
 
-			// 3D空間の中心にメッシュの中心が来るように、x, yを0.0～1.0から-0.5～0.5に変換する
-			// 画像は下向きが+Y、3Dは上向きが+Yなので反転
-			const float px = static_cast<float>(x) / (width - 1) * width - width * 0.5f;
-			const float py = -static_cast<float>(y) / (height - 1) * height + height * 0.5f;
+			if (hasSideDrawing) {
+				const float halfThickness = halfWidth * alpha;
+				const float rightX = centerX + halfThickness;
+				const float leftX = centerX - halfThickness;
 
-			mesh.addVertex(glm::vec3(px, py, maxHeight * alpha * alpha));
+				// 元のZはLayer2の横位置。Layer1のアルファで行の中央へ寄せる。
+				const float originalZ = -u;
+				const float centerZ = sideCenterZ[y];
+				const float rightAlpha = sampleFrontAlpha(rightX, y);
+				const float leftAlpha = sampleFrontAlpha(leftX, y);
+
+				const float rightZ = ofLerp(centerZ, originalZ, rightAlpha);
+				const float leftZ = ofLerp(centerZ, originalZ, leftAlpha);
+
+				mesh.addVertex(glm::vec3(rightX, py, rightZ));
+				backPositions.emplace_back(leftX, py, leftZ);
+			} else {
+				const float depth = maxHeight * alpha * alpha;
+				mesh.addVertex(glm::vec3(u, py, depth));
+				backPositions.emplace_back(u, py, -depth);
+			}
 
 			mesh.addNormal(glm::vec3(0.0f));
 		}
@@ -436,12 +547,8 @@ void ofApp::generateMesh() {
 	const int frontVertexCount = static_cast<int>(mesh.getNumVertices());
 	const std::size_t frontTriangleCount = mesh.getNumIndices() / 3;
 
-	// 表面の頂点を複製して裏面を作る
 	// 表の頂点iに対応する裏の頂点は i + frontVertexCount。
-	for (int i = 0; i < frontVertexCount; ++i) {
-		glm::vec3 position = mesh.getVertex(i);
-		position.z = -position.z;
-
+	for (const auto & position : backPositions) {
 		mesh.addVertex(position);
 		mesh.addNormal(glm::vec3(0.0f));
 	}
