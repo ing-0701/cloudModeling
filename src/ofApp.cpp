@@ -47,15 +47,22 @@ void ofApp::setup() {
 		uiX,
 		overlayOpacity.getPosition().y + overlayOpacity.getHeight() + 12.0f
 	};
-	// 背景ピッカー展開時も高さ900pxのウィンドウ内に収める。
+
 	layout.visibleLayerRows = 3;
 	layout.backgroundWidth = backgroundWidth;
 
-	// レイヤー操作ボタン68px + 一覧(1行24px)の下に16px空ける。
+	layout.addLayerButtonSize = { 256.0f, 24.0f };
+	layout.deleteLayerButtonSize = { 256.0f, 24.0f };
+	layout.layerRowSize = { 256.0f, 22.0f };
+
+	layout.showLayerOpacity = true;
+	layout.layerOpacitySliderSize = { 256.0f, 24.0f };
+
+	layout.backgroundButtonHeight = 22.0f;
+	layout.backgroundHueSize.y = 24.0f;
 	layout.backgroundButtonPosition = {
-		layout.layerAreaPosition.x,
-		layout.layerAreaPosition.y
-			+ 68.0f + 24.0f * layout.visibleLayerRows + 16.0f
+		uiX,
+		layout.layerAreaBottom() + 16.0f
 	};
 
 	editor.paint.setBackground(ofColor(50, 50, 50));
@@ -723,24 +730,31 @@ void ofApp::generateVolume(bool useOpacity) {
 
 	const float depthSize = static_cast<float>(width);
 	std::size_t insideCount = 0;
+	constexpr float noiseScale = 0.025f;
+	constexpr float noiseStrength = 0.45f;
 
 	struct RowSpan {
 		int first;
 		int end; // 最後に描かれた画素の右端
+		float maxAlpha;
 	};
 
 	auto findRowSpan = [width](const ofFloatPixels & pixels, int imageY) {
-		int first = 0;
-		while (first < width && pixels.getColor(first, imageY).a <= 0.0f) {
-			++first;
+		RowSpan span { width, width, 0.0f };
+
+		for (int x = 0; x < width; ++x) {
+			const float alpha = ofClamp(
+				pixels.getColor(x, imageY).a, 0.0f, 1.0f);
+			if (alpha <= 0.0f) {
+				continue;
+			}
+
+			span.first = std::min(span.first, x);
+			span.end = x + 1;
+			span.maxAlpha = std::max(span.maxAlpha, alpha);
 		}
 
-		int end = width;
-		while (end > first && pixels.getColor(end - 1, imageY).a <= 0.0f) {
-			--end;
-		}
-
-		return RowSpan { first, end };
+		return span;
 	};
 
 	std::vector<float> frontAlpha(volumeWidth);
@@ -752,6 +766,8 @@ void ofApp::generateVolume(bool useOpacity) {
 		float frontHalfWidth = 0.0f;
 		float sideCenter = 0.0f;
 		float sideHalfWidth = 0.0f;
+		float frontAlphaReference = 1.0f;
+		float sideAlphaReference = 1.0f;
 
 		if (useOpacity) {
 			const auto frontSpan = findRowSpan(frontPixels, imageY);
@@ -760,6 +776,9 @@ void ofApp::generateVolume(bool useOpacity) {
 				continue;
 			}
 
+			frontAlphaReference = frontSpan.maxAlpha;
+			sideAlphaReference = sideSpan.maxAlpha;
+
 			frontCenter = (frontSpan.first + frontSpan.end) * 0.5f;
 			frontHalfWidth = (frontSpan.end - frontSpan.first) * 0.5f;
 			sideCenter = (sideSpan.first + sideSpan.end) * 0.5f;
@@ -767,7 +786,8 @@ void ofApp::generateVolume(bool useOpacity) {
 		}
 
 		for (int x = 0; x < volumeWidth; ++x) {
-			frontAlpha[x] = ofClamp(frontPixels.getColor(x, imageY).a, 0.0f, 1.0f);
+			// 最も濃い画素を幅を100%残す基準にするためにfrontAlphaReferenceで割る
+			frontAlpha[x] = ofClamp(frontPixels.getColor(x, imageY).a, 0.0f, 1.0f) / frontAlphaReference;
 		}
 
 		for (int z = 0; z < volumeDepth; ++z) {
@@ -782,7 +802,8 @@ void ofApp::generateVolume(bool useOpacity) {
 			// 両方とも画像の横座標で距離を測る。単位はピクセル。
 			const float sideU = depthSize - distanceFromRight;
 			const float distanceZ = std::abs(sideU - sideCenter);
-			const float allowedHalfWidthX = frontHalfWidth * sideAlpha;
+			// 最も濃い画素を幅を100%残す基準にするためにfrontAlphaReferenceで割る
+			const float allowedHalfWidthX = frontHalfWidth * (sideAlpha / sideAlphaReference);
 
 			const std::size_t rowOffset = (static_cast<std::size_t>(z) * volumeHeight + y) * volumeWidth;
 
@@ -801,7 +822,12 @@ void ofApp::generateVolume(bool useOpacity) {
 					}
 				}
 
-				volumeDensity[rowOffset + x] = 1.0f;
+				const float noise = ofNoise(
+					(x + 0.5f) * noiseScale,
+					(y + 0.5f) * noiseScale,
+					distanceFromRight * noiseScale);
+
+				volumeDensity[rowOffset + x] = ofLerp(1.0f, noise, noiseStrength);
 				++insideCount;
 			}
 		}
@@ -834,8 +860,8 @@ void ofApp::generateVolume(bool useOpacity) {
 	glBindTexture(GL_TEXTURE_3D, volumeTexture);
 
 	// まずは補完せず、0または1の密度をそのまま参照する
-	glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-	glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
 	glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
 	glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 	glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
