@@ -1,4 +1,5 @@
 // Icon Resource Definition
+// Windows実行ファイルに埋め込むアイコンの資源番号。構成によって下の画像ファイルを切り替える。
 #define MAIN_ICON                       102
 
 #if defined(_DEBUG)

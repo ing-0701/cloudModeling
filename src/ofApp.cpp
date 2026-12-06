@@ -1,10 +1,12 @@
 #include "ofApp.h"
 
 #include <algorithm>
+#include <cmath>
 #include <map>
 #include <utility>
 
 //--------------------------------------------------------------
+// ブラシとUIを整えた後、3D用のカメラ、画面サイズのFBO、シェーダーを初期化する。
 void ofApp::setup() {
 	ofLogToConsole();
 
@@ -27,7 +29,11 @@ void ofApp::setup() {
 
 	// UIの配置はcloudModeling側で指定する。
 	const float uiX = editor.paint.canvasWidth + 8.0f;
-	const float uiWidth = 170.0f;
+	const float backgroundWidth = 140.0f;
+
+	// キャンバスに重ねる3D表示の不透明度。
+	overlayOpacity.setup("3D overlay", 0.0f, 0.0f, 1.0f, 256.0f, 20.0f);
+	overlayOpacity.setPosition(uiX, 500.0f);
 
 	paintcoreui::PaintEditorLayout layout;
 
@@ -37,21 +43,30 @@ void ofApp::setup() {
 	// カラーピッカーとHueスライダーの下。
 	layout.brushPanelPosition = { uiX, 324.0f };
 
-	// Brushパネルの下。
+	// 不透明度スライダーの下。
 	// 追加・削除ボタンと、その下の一覧をまとめて配置する。
+	// レイヤー欄の先頭は3D overlayの下端から求め、上下が重ならない間隔を設ける。
 	layout.layerAreaPosition = {
 		uiX,
-		500.0f
+		overlayOpacity.getPosition().y + overlayOpacity.getHeight() + 12.0f
 	};
-	// 背景ピッカー展開時の下端を998pxに収める。
-	layout.visibleLayerRows = 3;
-	layout.backgroundWidth = uiWidth;
 
-	// レイヤー操作ボタン68px + 一覧(1行24px)の下に16px空ける。
+	layout.visibleLayerRows = 3;
+	layout.backgroundWidth = backgroundWidth;
+
+	layout.addLayerButtonSize = { 256.0f, 24.0f };
+	layout.deleteLayerButtonSize = { 256.0f, 24.0f };
+	layout.layerRowSize = { 256.0f, 22.0f };
+
+	// 選択中のレイヤーに作用するPaintCore側のスライダーを表示する。アプリ側の3D overlayとは別の設定。
+	layout.showLayerOpacity = true;
+	layout.layerOpacitySliderSize = { 256.0f, 24.0f };
+
+	layout.backgroundButtonHeight = 22.0f;
+	layout.backgroundHueSize.y = 24.0f;
 	layout.backgroundButtonPosition = {
-		layout.layerAreaPosition.x,
-		layout.layerAreaPosition.y
-			+ 68.0f + 24.0f * layout.visibleLayerRows + 16.0f
+		uiX,
+		layout.layerAreaBottom() + 16.0f
 	};
 
 	editor.paint.setBackground(ofColor(50, 50, 50));
@@ -65,17 +80,20 @@ void ofApp::setup() {
 			<< "Failed to load bin/data/cloudTexture1.png";
 	}
 
+	// アプリで用意した雲の素材を、PaintCoreのペン・消しゴムの共通スタンプとして使う。
 	editor.paint.engine.brush.setImageStamp(cloudStamp);
 
 	// ここまでがペイントソフト
 
-	camera.setPosition(0, 0, 600);
+	camera.setDistance(initialCameraDistance);
+	// 操作領域はウィンドウ座標で指定する。下側の3Dビューだけがカメラ入力を受ける。
 	camera.setControlArea(ofRectangle(
 		0, canvasSettings.height,
 		canvasSettings.width, canvasSettings.height));
 	light.setPointLight();
 	light.setPosition(-250, 300, 350);
 
+	// 3Dの描画先はキャンバスと同じ画素数。メッシュの前後関係を描けるよう深度を確保する。
 	ofFbo::Settings s3D;
 	s3D.width = canvasSettings.width;
 	s3D.height = canvasSettings.height;
@@ -83,6 +101,7 @@ void ofApp::setup() {
 
 	fbo3D.allocate(s3D);
 
+	// 以前の合成画像を受けるバッファ。現在のメッシュとボリュームはレイヤーを個別に読む。
 	mergedFbo.allocate(
 		canvasSettings.width,
 		canvasSettings.height,
@@ -95,10 +114,12 @@ void ofApp::setup() {
 }
 
 //--------------------------------------------------------------
+// 現状はアプリ独自の毎フレーム更新を置いていない。カメラの入力処理はofEasyCamが受け持つ。
 void ofApp::update() {
 }
 
 //--------------------------------------------------------------
+// まずペイント画面を描き、3Dの描画結果をその下と必要に応じてキャンバス上へ表示する。
 void ofApp::draw() {
 	ofBackground(35);
 	editor.draw();
@@ -122,9 +143,11 @@ void ofApp::draw() {
 
 	ofClear(editor.paint.getBackground() * 0.8f);
 
+	// FBO内では表示領域の原点が左上の(0, 0)になる。入力用のウィンドウ座標とは区別する。
 	camera.begin(
 		ofRectangle(0, 0, canvasSettings.width, canvasSettings.height));
 
+	// 画面に出す対象を切り替える。メッシュは深度テストと照明、ボリュームはレイマーチングを使う。
 	if (showVolume) {
 		drawVolume();
 	} else {
@@ -148,27 +171,57 @@ void ofApp::draw() {
 	ofPushStyle();
 	ofSetColor(255);
 	fbo3D.draw(0, canvasSettings.height, canvasSettings.width, canvasSettings.height);
+
+	// 同じ3D画像をキャンバス上にも重ねる（ペイント画像には含めない）。
+	if (overlayOpacity > 0.0f) {
+		ofEnableAlphaBlending();
+		ofSetColor(255, 255, 255, 255.0f * static_cast<float>(overlayOpacity));
+		fbo3D.draw(0, 0, canvasSettings.width, canvasSettings.height);
+	}
 	ofPopStyle();
+
+	drawViewGizmo();
+	overlayOpacity.draw();
 }
 
 //--------------------------------------------------------------
+// 軸切り替えと3D生成のショートカットを先に処理し、残りをペイントのキー操作へ渡す。
 void ofApp::keyPressed(int key) {
 	const bool ctrl = ofGetKeyPressed(OF_KEY_CONTROL);
+	const bool shift = ofGetKeyPressed(OF_KEY_SHIFT);
+	const int axis = (key == 'x' || key == 'X') ? 0
+		: (key == 'y' || key == 'Y')			? 1
+		: (key == 'z' || key == 'Z')			? 2
+												: -1;
+
+	if (!ctrl && !ofGetKeyPressed(OF_KEY_ALT) && axis >= 0) {
+		// キーを押し続けたときのリピートで表裏が連続反転しないようにする。
+		if (!axisKeyDown[axis]) {
+			axisKeyDown[axis] = true;
+			snapCameraToAxis(axis);
+		}
+		return;
+	}
+
+	// 文字の大小と、環境によってCtrlと同時に通知される制御文字の両方を受け付ける。
 	const bool isM = key == 'm' || key == 'M' || key == 13;
 	const bool isV = key == 'v' || key == 'V' || key == 22;
 
 	if (ctrl && (isM || isV)) {
+		// 生成には確定画像を使うため、プレビュー中のストロークがある場合は開始しない。
 		if (editor.paint.isDrawing()) {
 			ofLogWarning("cloudModeling")
 				<< "Generation skipped: stroke in progress.";
 			return;
 		}
 
-		if (isM) {
-			generateMesh();
+		if (isV && shift) {
+			generateVolume(true); // Ctrl+Shift+V
+		} else if (isM) {
+			generateMesh(); // Ctrl+M
 			showVolume = false;
 		} else {
-			generateVolume();
+			generateVolume(false); // Ctrl+V
 		}
 
 		return;
@@ -178,25 +231,76 @@ void ofApp::keyPressed(int key) {
 }
 
 //--------------------------------------------------------------
+// 離した軸キーの状態を解除し、次の押下で再び視点を切り替えられるようにする。
 void ofApp::keyReleased(int key) {
+	if (key == 'x' || key == 'X') axisKeyDown[0] = false;
+	if (key == 'y' || key == 'Y') axisKeyDown[1] = false;
+	if (key == 'z' || key == 'Z') axisKeyDown[2] = false;
 }
 
 //--------------------------------------------------------------
+// 指定した軸から原点を等倍の平行投影で見る。同じ軸の正面にいた場合は反対側に移動する。
+void ofApp::snapCameraToAxis(int axis) {
+	glm::vec3 direction(0.0f);
+	direction[axis] = 1.0f;
+
+	const glm::vec3 offset = camera.getGlobalPosition()
+		- camera.getTarget().getGlobalPosition();
+	const glm::vec3 target(0.0f);
+	const float currentDistance = glm::length(offset);
+	const float distance = initialCameraDistance;
+
+	// 実際の位置と向きから判定するため、マウスで回した後も正しく切り替わる。
+	if (currentDistance > 0.0f
+		&& glm::dot(offset / currentDistance, direction) > 0.9999f
+		&& glm::dot(camera.getZAxis(), direction) > 0.9999f) {
+		direction = -direction;
+	}
+
+	// 慣性・移動・拡大縮小をリセットし、原点を等倍の平行投影で見る。
+	camera.reset();
+	camera.setScale(1.0f);
+	camera.setTarget(target);
+	camera.setPosition(target + direction * distance);
+
+	// Y軸から見下ろす・見上げる場合はYを上方向に使えないため、Z方向を基準に画面の向きを決める。
+	const glm::vec3 up = axis == 1
+		? glm::vec3(0, 0, -direction.y)
+		: glm::vec3(0, 1, 0);
+	camera.lookAt(target, up);
+	camera.setDistance(distance);
+	camera.enableOrtho();
+}
+
+//--------------------------------------------------------------
+// ボタンを押していない移動には、アプリ側の追加動作を割り当てていない。
 void ofApp::mouseMoved(int x, int y) {
 }
 
 //--------------------------------------------------------------
+// 押し始めた場所で判断するため、描画中にカーソルが3D領域へ移っても投影を切り替えない。
 void ofApp::mouseDragged(int x, int y, int button) {
+	if (button == cameraDragButton && camera.getOrtho()) {
+		// 3D領域で始まったドラッグだけ、通常の透視投影へ戻す。
+		camera.disableOrtho();
+		camera.setScale(1.0f);
+	}
 	editor.mouseDragged(x, y, button);
 }
 
 //--------------------------------------------------------------
+// 3Dドラッグの開始を覚えたうえで、必要なクリックだけをペイントUIへ渡す。
 void ofApp::mousePressed(int x, int y, int button) {
+	if (camera.getControlArea().inside(x, y)) {
+		cameraDragButton = button;
+	}
+
 	if (button != OF_MOUSE_BUTTON_LEFT
 		|| editor.paint.isDrawing()) {
 		return;
 	}
 
+	// 画像の読み込み失敗で止めるのはキャンバスへの描画。操作欄のボタン類は引き続き使える。
 	const bool insideCanvas = x >= 0
 		&& y >= 0
 		&& x < editor.paint.canvasWidth
@@ -210,37 +314,48 @@ void ofApp::mousePressed(int x, int y, int button) {
 }
 
 //--------------------------------------------------------------
+// ドラッグボタンの記録を解除し、PaintEditorにもストロークやレイヤー操作の終了を伝える。
 void ofApp::mouseReleased(int x, int y, int button) {
+	if (button == cameraDragButton) {
+		cameraDragButton = -1;
+	}
 	editor.mouseReleased(x, y, button);
 }
 
 //--------------------------------------------------------------
+// ウィンドウにカーソルが入ったときの追加動作はない。
 void ofApp::mouseEntered(int x, int y) {
 }
 
 //--------------------------------------------------------------
+// ウィンドウからカーソルが出たときの追加動作はない。
 void ofApp::mouseExited(int x, int y) {
 }
 
 //--------------------------------------------------------------
+// 現在のキャンバス・3D表示とUIの寸法はsetupで決める。ウィンドウ変更で再配置しない。
 void ofApp::windowResized(int w, int h) {
 }
 
 //--------------------------------------------------------------
+// openFrameworksのメッセージを受ける入口。現在はアプリ独自のメッセージ処理を使っていない。
 void ofApp::gotMessage(ofMessage msg) {
 }
 
 //--------------------------------------------------------------
+// ファイルをドロップしたときの入口。現在は画像の読み込みをここには割り当てていない。
 void ofApp::dragEvent(ofDragInfo dragInfo) {
 }
 
 //--------------------------------------------------------------
+// ペイント側には縦スクロール量を渡す。どの領域でレイヤー一覧を動かすかはPaintEditorが判断する。
 void ofApp::mouseScrolled(
 	int x, int y, float scrollX, float scrollY) {
 	editor.mouseScrolled(scrollY);
 }
 
 //--------------------------------------------------------------
+// 手動で生成したOpenGLのテクスチャを、アプリの終了時に解放する。
 void ofApp::exit() {
 	if (volumeTexture != 0) {
 		glDeleteTextures(1, &volumeTexture);
@@ -249,56 +364,200 @@ void ofApp::exit() {
 }
 
 //--------------------------------------------------------------
+// カメラの位置とは独立した画面上の目印。回転だけを反映して現在のXYZ方向を示す。
+void ofApp::drawViewGizmo() {
+	ofPushMatrix();
+	ofPushStyle();
+
+	// 3D表示領域の右上
+	ofTranslate(
+		canvasSettings.width - 60,
+		canvasSettings.height + 60);
+
+	// 画面の下向きYと3D空間の上向きYを変換してから、カメラの逆回転を適用する。
+	ofScale(1, -1, 1);
+	ofMultMatrix(glm::mat4_cast(
+		glm::inverse(camera.getGlobalOrientation())));
+
+	ofSetLineWidth(3);
+	ofDrawAxis(40);
+
+	ofPopStyle();
+	ofPopMatrix();
+}
+
+//--------------------------------------------------------------
+// Layer1単独ではZ方向に盛り上げる。Layer2も使う場合は横から見た面を土台にし、双方の画素アルファで頂点を変形する。
 void ofApp::generateMesh() {
 	ofLogNotice("cloudModeling") << "generating now...";
 	const auto startedAt = ofGetElapsedTimeMillis();
 	const int width = canvasSettings.width;
 	const int height = canvasSettings.height;
+	// Layer1だけで作る場合の最大半厚。両側の奥行きにはアルファの二乗を掛ける。
 	const float maxHeight = 100.0f;
-
-	// まずはレイヤーを合成した画像を生成
-	mergedFbo.begin();
-	ofPushStyle();
-
-	ofClear(0, 0, 0, 0);
-	editor.paint.drawCanvas(false);
-
-	ofPopStyle();
-	mergedFbo.end();
-
-	ofFloatPixels pixels;
-	mergedFbo.readToPixels(pixels);
-	ofLogNotice("cloudModeling")
-		<< "Merged image ready: " << width << " x " << height << ". Building mesh...";
-
-	mesh.clear();
-	mesh.setMode(OF_PRIMITIVE_TRIANGLES);
 
 	if (width < 2 || height < 2) {
 		ofLogError("cloudModeling") << "Mesh generation failed: invalid canvas size.";
 		return;
 	}
 
-	// ピクセル番号　→　メッシュ頂点番号
-	// 透明なピクセルは-1のまま
-	std::vector<int> vertexIds(width * height, -1);
+	auto & paint = editor.paint;
+	constexpr int frontLayerId = 1; // +Zから見た図
+	constexpr int sideLayerId = 2; // +Xから見た図
 
-	for (int y = 0; y < height; ++y) {
+	// 背景、表示ON/OFF、レイヤー全体の表示不透明度を含まない確定画像をGPUから読み戻す。
+	auto readLayer = [&](int layerId, ofFloatPixels & pixels) {
+		const auto & canvas = paint.getLayer(layerId).canvas;
+		if (!canvas.isAllocated()) {
+			return false;
+		}
+
+		canvas.readToPixels(pixels);
+		return pixels.isAllocated()
+			&& pixels.getWidth() == width
+			&& pixels.getHeight() == height
+			&& pixels.getNumChannels() == 4;
+	};
+
+	ofFloatPixels frontPixels;
+	if (paint.findLayerIndex(frontLayerId) < 0
+		|| !readLayer(frontLayerId, frontPixels)) {
+		ofLogError("cloudModeling") << "Mesh generation failed: cannot read Layer1.";
+		return;
+	}
+
+	ofFloatPixels sidePixels;
+	// Layer2が存在しても全透明なら1視点の生成を選ぶ。画像の実データで判断する。
+	bool hasSideDrawing = false;
+	if (paint.findLayerIndex(sideLayerId) >= 0) {
+		if (!readLayer(sideLayerId, sidePixels)) {
+			ofLogError("cloudModeling") << "Mesh generation failed: cannot read Layer2.";
+			return;
+		}
+
+		const float * rgba = sidePixels.getData();
+		for (std::size_t i = 3; i < sidePixels.size(); i += 4) {
+			if (rgba[i] > 0.0f) {
+				hasSideDrawing = true;
+				break;
+			}
+		}
+	}
+
+	ofLogNotice("cloudModeling")
+		<< (hasSideDrawing ? "Building mesh from Layer1 and Layer2."
+						   : "Building mesh from Layer1.");
+
+	// 画像の横方向の端点を、原点を中心にしたワールド座標の端点へ割り当てる。
+	auto imageX = [width](int x) {
+		return static_cast<float>(x) / (width - 1) * width - width * 0.5f;
+	};
+
+	// 画像の横一列でアルファが正の部分の両端。途中の透明な隙間は両端の計算には含まれる。
+	struct RowBounds {
+		bool hasDrawing = false;
+		float minX = 0.0f;
+		float maxX = 0.0f;
+	};
+
+	auto findRowBounds = [&](const ofFloatPixels & pixels, int y) {
+		RowBounds row;
 		for (int x = 0; x < width; ++x) {
-			const float alpha = ofClamp(pixels.getColor(x, y).a, 0.0f, 1.0f);
-
-			if (alpha <= 0.0f) {
+			if (pixels.getColor(x, y).a <= 0.0f) {
 				continue;
 			}
 
+			const float px = imageX(x);
+			if (!row.hasDrawing) {
+				row.minX = px;
+				row.hasDrawing = true;
+			}
+			row.maxX = px;
+		}
+		return row;
+	};
+
+	std::vector<RowBounds> frontRows(height);
+	std::vector<float> sideCenterZ(height, 0.0f);
+
+	if (hasSideDrawing) {
+		for (int y = 0; y < height; ++y) {
+			frontRows[y] = findRowBounds(frontPixels, y);
+
+			const auto sideRow = findRowBounds(sidePixels, y);
+			if (sideRow.hasDrawing) {
+				// Layer2の画像の右方向はワールド座標の-Z。
+				sideCenterZ[y] = -(sideRow.minX + sideRow.maxX) * 0.5f;
+			}
+		}
+	}
+
+	// 頂点のワールドXを画像の列へ戻す。画素の中心からずれた位置では左右のアルファを線形補間する。
+	auto sampleFrontAlpha = [&](float worldX, int y) {
+		const float pixelX = ofClamp(
+			(worldX + width * 0.5f) / width * (width - 1),
+			0.0f,
+			static_cast<float>(width - 1));
+
+		const int x0 = static_cast<int>(pixelX);
+		const int x1 = std::min(x0 + 1, width - 1);
+		const float t = pixelX - x0;
+
+		const float a0 = frontPixels.getColor(x0, y).a;
+		const float a1 = frontPixels.getColor(x1, y).a;
+		return ofClamp(ofLerp(a0, a1, t), 0.0f, 1.0f);
+	};
+
+	mesh.clear();
+	mesh.setMode(OF_PRIMITIVE_TRIANGLES);
+
+	// この画像の透明画素は面の穴になる。backPositionsは表面の頂点と同じ順番で裏面の頂点を保持する。
+	const auto & shapePixels = hasSideDrawing ? sidePixels : frontPixels;
+	std::vector<int> vertexIds(width * height, -1);
+	std::vector<glm::vec3> backPositions;
+
+	for (int y = 0; y < height; ++y) {
+		const auto & row = frontRows[y];
+		if (hasSideDrawing && !row.hasDrawing) {
+			continue;
+		}
+
+		const float py = height * 0.5f - static_cast<float>(y) / (height - 1) * height;
+		const float centerX = (row.minX + row.maxX) * 0.5f;
+		const float halfWidth = (row.maxX - row.minX) * 0.5f;
+
+		for (int x = 0; x < width; ++x) {
+			const float alpha = ofClamp(shapePixels.getColor(x, y).a, 0.0f, 1.0f);
+			if (alpha <= 0.0f) {
+				continue; // 透明な場所には表裏とも頂点を作らない。
+			}
+
+			const float u = imageX(x);
 			vertexIds[y * width + x] = static_cast<int>(mesh.getNumVertices());
 
-			// 3D空間の中心にメッシュの中心が来るように、x, yを0.0～1.0から-0.5～0.5に変換する
-			// 画像は下向きが+Y、3Dは上向きが+Yなので反転
-			const float px = static_cast<float>(x) / (width - 1) * width - width * 0.5f;
-			const float py = -static_cast<float>(y) / (height - 1) * height + height * 0.5f;
+			if (hasSideDrawing) {
+				// 前面・背面をLayer1の行の中心に向かって同じ割合で寄せる。行全体が原点へ動くことはない。
+				const float halfThickness = halfWidth * alpha;
+				const float rightX = centerX + halfThickness;
+				const float leftX = centerX - halfThickness;
 
-			mesh.addVertex(glm::vec3(px, py, maxHeight * alpha * alpha));
+				// 元のZはLayer2の横位置。Layer1のアルファで行の中央へ寄せる。
+				const float originalZ = -u;
+				const float centerZ = sideCenterZ[y];
+				const float rightAlpha = sampleFrontAlpha(rightX, y);
+				const float leftAlpha = sampleFrontAlpha(leftX, y);
+
+				// Layer1のアルファは表裏それぞれのX位置から読むため、対応する2頂点のZは異なる場合がある。
+				const float rightZ = ofLerp(centerZ, originalZ, rightAlpha);
+				const float leftZ = ofLerp(centerZ, originalZ, leftAlpha);
+
+				mesh.addVertex(glm::vec3(rightX, py, rightZ));
+				backPositions.emplace_back(leftX, py, leftZ);
+			} else {
+				const float depth = maxHeight * alpha * alpha;
+				mesh.addVertex(glm::vec3(u, py, depth));
+				backPositions.emplace_back(u, py, -depth);
+			}
 
 			mesh.addNormal(glm::vec3(0.0f));
 		}
@@ -306,6 +565,7 @@ void ofApp::generateMesh() {
 
 	// index = a, b, cの3頂点が存在するときだけ面を追加する
 	// 同時に、面の法線を頂点へ加算する(頂点の法線の初期値は0)
+	// 頂点がない場所をまたぐ三角形は作らない。外積の長さは面積に比例し、広い面ほど頂点法線に強く寄与する。
 	auto addFace = [&](int a, int b, int c) {
 		if (a < 0 || b < 0 || c < 0) {
 			return;
@@ -341,12 +601,8 @@ void ofApp::generateMesh() {
 	const int frontVertexCount = static_cast<int>(mesh.getNumVertices());
 	const std::size_t frontTriangleCount = mesh.getNumIndices() / 3;
 
-	// 表面の頂点を複製して裏面を作る
 	// 表の頂点iに対応する裏の頂点は i + frontVertexCount。
-	for (int i = 0; i < frontVertexCount; ++i) {
-		glm::vec3 position = mesh.getVertex(i);
-		position.z = -position.z;
-
+	for (const auto & position : backPositions) {
 		mesh.addVertex(position);
 		mesh.addNormal(glm::vec3(0.0f));
 	}
@@ -354,6 +610,7 @@ void ofApp::generateMesh() {
 	// 辺の使用回数と、ベクトルを保存する。
 	// 辺が面の内部にあるか輪郭にあるかを判断するため
 	// 二回使われていたなら二枚の面に挟まれているので輪郭じゃない
+	// 辺の向きは表面の最初の三角形から覚え、別の三角形との共有判定には向きを無視したキーを使う。
 	struct EdgeInfo {
 		int from = 0;
 		int to = 0;
@@ -407,6 +664,7 @@ void ofApp::generateMesh() {
 
 		const int a = edge.from;
 		const int b = edge.to;
+		// 表と裏で同じ順に頂点を並べているため、表の頂点番号に表の頂点数を足して裏の対応点を得る。
 		const int backA = a + frontVertexCount;
 		const int backB = b + frontVertexCount;
 
@@ -444,9 +702,12 @@ void ofApp::generateMesh() {
 }
 
 //--------------------------------------------------------------
-void ofApp::generateVolume() {
-	ofLogNotice("cloudModeling") << "generating volume now ...";
-	const auto startedAt = ofGetElapsedTimeMillis();
+// 2方向の投影を満たすボクセルを残し、基準面の不透明度を保つように反対面の濃淡で密度を配分する。
+void ofApp::generateVolume(bool useOpacity) {
+	ofLogNotice("cloudModeling")
+		<< (useOpacity
+				   ? "Generating volume: silhouette + opacity."
+				   : "Generating volume: silhouette only.");
 
 	if (!volumeShader.isLoaded()) {
 		ofLogError("cloudModeling")
@@ -457,33 +718,63 @@ void ofApp::generateVolume() {
 	const int width = canvasSettings.width;
 	const int height = canvasSettings.height;
 
-	if (width < 2 || height < 2 || !mergedFbo.isAllocated()) {
-		ofLogError("cloudModeling")
-			<< "Volume generation failed: invalid canvas or merge FBO.";
+	if (width < 2 || height < 2) {
+		ofLogError("cloudModeling") << "Volume generation failed: invalid canvas size.";
 		return;
 	}
 
-	// generateMesh()と同じ方法で、背景を含めず合成する
-	mergedFbo.begin();
-	ofPushStyle();
+	auto & paint = editor.paint;
+	constexpr int frontLayerId = 1; // +Zから見た図
+	constexpr int sideLayerId = 2; // +Xから見た図
 
-	ofClear(0, 0, 0, 0);
-	editor.paint.drawCanvas(false);
+	auto readLayer = [&](int layerId, ofFloatPixels & pixels) {
+		if (paint.findLayerIndex(layerId) < 0) {
+			return false;
+		}
 
-	ofPopStyle();
-	mergedFbo.end();
+		const auto & canvas = paint.getLayer(layerId).canvas;
+		if (!canvas.isAllocated()) {
+			return false;
+		}
 
-	ofFloatPixels pixels;
-	mergedFbo.readToPixels(pixels);
+		canvas.readToPixels(pixels);
+		return pixels.isAllocated()
+			&& pixels.getWidth() == width
+			&& pixels.getHeight() == height
+			&& pixels.getNumChannels() == 4;
+	};
 
-	if (!pixels.isAllocated()
-		|| pixels.getWidth() != width
-		|| pixels.getHeight() != height
-		|| pixels.getNumChannels() != 4) {
+	ofFloatPixels frontPixels;
+	ofFloatPixels sidePixels;
+	if (!readLayer(frontLayerId, frontPixels)
+		|| !readLayer(sideLayerId, sidePixels)) {
 		ofLogError("cloudModeling")
-			<< "Volume generation failed: invalid RGBA image.";
+			<< "Volume generation requires both Layer1 and Layer2.";
 		return;
 	}
+
+	// 形の外側の透明画素を平均に混ぜない。平均値は密度の基準にする視点の選択だけに使う。
+	auto averageNonzeroAlpha = [](const ofFloatPixels & pixels) {
+		double sum = 0.0;
+		std::size_t count = 0;
+		const float * rgba = pixels.getData();
+
+		// RGBAのAだけを読み、透明な画素は分母にも含めない。
+		for (std::size_t i = 3; i < pixels.size(); i += 4) {
+			const float alpha = ofClamp(rgba[i], 0.0f, 1.0f);
+			if (alpha > 0.0f) {
+				sum += alpha;
+				++count;
+			}
+		}
+
+		return count > 0 ? sum / static_cast<double>(count) : 0.0;
+	};
+
+	const double frontMeanAlpha = averageNonzeroAlpha(frontPixels);
+	const double sideMeanAlpha = averageNonzeroAlpha(sidePixels);
+	// 同点ならLayer1をA面にする。trueならX,Yを固定してZ方向の密度を補正する。
+	const bool matchFront = frontMeanAlpha <= sideMeanAlpha;
 
 	volumeWidth = width;
 	volumeHeight = height;
@@ -502,51 +793,234 @@ void ofApp::generateVolume() {
 
 	volumeReady = false;
 
+	// 密度配列の要素数。添字の積は最初にsize_tにして、整数の範囲を確保する。
 	const std::size_t voxelCount = static_cast<std::size_t>(volumeWidth) * volumeHeight * volumeDepth;
 
 	// x * y * z個の密度の配列を0.0fで初期化
 	volumeDensity.assign(voxelCount, 0.0f);
 
-	const float depthSize = volumeMaxHeight * 2.0f;
+	const float depthSize = static_cast<float>(width);
 	std::size_t insideCount = 0;
+	// Zが固定されたXY平面ひとつ分。全体の添字は z * sliceSize + y * volumeWidth + x。
+	const std::size_t sliceSize = static_cast<std::size_t>(volumeWidth) * volumeHeight;
+	// +Zから見ると横はX、+Xから見ると横はZ。
+	const int projectionWidth = matchFront ? volumeWidth : volumeDepth;
+	const std::size_t columnCount = static_cast<std::size_t>(projectionWidth) * volumeHeight;
+	// A面の1画素から伸びるレイごとに、Carvingで残るボクセルを数える。
+	std::vector<int> occupiedCountByColumn(columnCount, 0);
 
-	// x, yごとの透明度を出して、zの範囲を確認し、メッシュに収まる部分の密度を1にする
+	// Carvingと密度補正で、同じZを同じLayer2の画素に対応させる。
+	std::vector<int> sidePixelX(volumeDepth);
+	for (int z = 0; z < volumeDepth; ++z) {
+		const float distanceFromRight = (z + 0.5f) * depthSize / volumeDepth;
+		sidePixelX[z] = width - 1 - static_cast<int>(distanceFromRight);
+	}
+
+	// matchFrontがtrueならAはLayer1、BはLayer2。
+	// A面の反対側のレイヤーをBとし、Bの画素アルファを各ボクセルに配る密度の重みにする。
+	const auto & detailPixels = matchFront ? sidePixels : frontPixels;
+	const int detailWidth = matchFront ? volumeDepth : volumeWidth;
+
+	std::vector<float> detailWeight(
+		static_cast<std::size_t>(detailWidth) * volumeHeight, 0.0f);
+	// A面の同じレイに乗るボクセルでも、B面に投影される位置は異なる。残った位置の重みだけを合計する。
+	std::vector<double> weightSumByColumn(columnCount, 0.0);
+
 	for (int y = 0; y < volumeHeight; ++y) {
-		// ボクセル中心に対応する画像の行
-		// ボリュームのYは下から上、画像は上から下
-		// 計算の詳細はxの計算を参照されたし
-		const int imageY = height - 1 - std::min(height - 1, static_cast<int>((y + 0.5f) / volumeHeight * height));
+		const int imageY = height - 1 - y;
+		const std::size_t detailRow = static_cast<std::size_t>(y) * detailWidth;
 
-		for (int x = 0; x < volumeWidth; ++x) {
-			// x(該当ボクセル)に+0.5をし、ボクセルの中心座標を求める
-			// ボクセルの幅で割って正規化したあとで画像の幅をかけ、xが画像のx座標で言うとどこかを算出する
-			const int imageX = std::min(width - 1, static_cast<int>((x + 0.5f) / volumeWidth * width));
+		for (int u = 0; u < detailWidth; ++u) {
+			const int imageX = matchFront ? sidePixelX[u] : u;
+			detailWeight[detailRow + u] = ofClamp(
+				detailPixels.getColor(imageX, imageY).a, 0.0f, 1.0f);
+		}
+	}
 
+	// 左端、右端の次の位置、行内で最大のアルファ。左右端の差がピクセル単位の幅になる。
+	struct RowSpan {
+		int first;
+		int end; // 最後に描かれた画素の右端
+		float maxAlpha;
+	};
+
+	auto findRowSpan = [width](const ofFloatPixels & pixels, int imageY) {
+		RowSpan span { width, width, 0.0f };
+
+		for (int x = 0; x < width; ++x) {
 			const float alpha = ofClamp(
-				pixels.getColor(imageX, imageY).a,
-				0.0f, 1.0f);
-
+				pixels.getColor(x, imageY).a, 0.0f, 1.0f);
 			if (alpha <= 0.0f) {
 				continue;
 			}
 
-			// そのx, yにおけるzの範囲の上限
-			const float halfThickness = volumeMaxHeight * alpha * alpha;
+			span.first = std::min(span.first, x);
+			span.end = x + 1;
+			span.maxAlpha = std::max(span.maxAlpha, alpha);
+		}
 
-			for (int z = 0; z < volumeDepth; ++z) {
-				// 今回のzは0～depthSize(volumeMaxHeight * 2)
-				// z幅の中心がz=volumeMazHeight
-				// よって、-volumeHeightにすることでzが-volumeHeight～volumeHeight(中心が0)に直せる
-				const float worldZ = -volumeMaxHeight + (z + 0.5f) / volumeDepth * depthSize;
+		return span;
+	};
 
-				if (std::abs(worldZ) > halfThickness) {
+	std::vector<float> frontAlpha(volumeWidth);
+
+	for (int y = 0; y < volumeHeight; ++y) {
+		const int imageY = height - 1 - y;
+
+		const std::size_t detailRow = static_cast<std::size_t>(y) * detailWidth;
+
+		float frontCenter = 0.0f;
+		float frontHalfWidth = 0.0f;
+		float sideCenter = 0.0f;
+		float sideHalfWidth = 0.0f;
+		// Ctrl+Shift+Vではその高さの最濃画素を幅100%の基準にする。通常のCtrl+Vではアルファの正負だけを使う。
+		float frontAlphaReference = 1.0f;
+		float sideAlphaReference = 1.0f;
+
+		if (useOpacity) {
+			const auto frontSpan = findRowSpan(frontPixels, imageY);
+			const auto sideSpan = findRowSpan(sidePixels, imageY);
+			if (frontSpan.first == frontSpan.end || sideSpan.first == sideSpan.end) {
+				continue;
+			}
+
+			frontAlphaReference = frontSpan.maxAlpha;
+			sideAlphaReference = sideSpan.maxAlpha;
+
+			frontCenter = (frontSpan.first + frontSpan.end) * 0.5f;
+			frontHalfWidth = (frontSpan.end - frontSpan.first) * 0.5f;
+			sideCenter = (sideSpan.first + sideSpan.end) * 0.5f;
+			sideHalfWidth = (sideSpan.end - sideSpan.first) * 0.5f;
+		}
+
+		for (int x = 0; x < volumeWidth; ++x) {
+			// 最も濃い画素を幅を100%残す基準にするためにfrontAlphaReferenceで割る
+			frontAlpha[x] = ofClamp(frontPixels.getColor(x, imageY).a, 0.0f, 1.0f) / frontAlphaReference;
+		}
+
+		for (int z = 0; z < volumeDepth; ++z) {
+			// +Zに進むほど、Layer2の画像上では左に進む。
+			const float distanceFromRight = (z + 0.5f) * depthSize / volumeDepth;
+			const int sideX = width - 1 - static_cast<int>(distanceFromRight);
+			const float sideAlpha = ofClamp(sidePixels.getColor(sideX, imageY).a, 0.0f, 1.0f);
+			// 側面図で透明なら、このY・Zに対応するX方向の列はすべて削る。
+			if (sideAlpha <= 0.0f) {
+				continue;
+			}
+
+			// 両方とも画像の横座標で距離を測る。単位はピクセル。
+			const float sideU = depthSize - distanceFromRight;
+			const float distanceZ = std::abs(sideU - sideCenter);
+			// 最も濃い画素を幅を100%残す基準にするためにfrontAlphaReferenceで割る
+			const float allowedHalfWidthX = frontHalfWidth * (sideAlpha / sideAlphaReference);
+
+			const std::size_t rowOffset = (static_cast<std::size_t>(z) * volumeHeight + y) * volumeWidth;
+
+			for (int x = 0; x < volumeWidth; ++x) {
+				const float alpha = frontAlpha[x];
+				if (alpha <= 0.0f) {
 					continue;
 				}
 
-				const std::size_t index = (static_cast<std::size_t>(z) * volumeHeight + y) * volumeWidth + x;
+				if (useOpacity) {
+					const float distanceX = std::abs((x + 0.5f) - frontCenter);
+					const float allowedHalfWidthZ = sideHalfWidth * alpha;
 
-				volumeDensity[index] = 1.0f;
+					// 前面図のアルファはZ方向の範囲を、側面図のアルファはX方向の範囲を決める。両方に入る位置だけを残す。
+					if (distanceX > allowedHalfWidthX || distanceZ > allowedHalfWidthZ) {
+						continue;
+					}
+				}
+
+				// この段階の1は内部の印。最終的な光学密度はCarvingを終えてから設定する。
+				volumeDensity[rowOffset + x] = 1.0f;
+
+				const int u = matchFront ? x : z;
+				const std::size_t columnIndex = static_cast<std::size_t>(y) * projectionWidth + u;
+				++occupiedCountByColumn[columnIndex];
+				const int detailU = matchFront ? z : x;
+				weightSumByColumn[columnIndex] += detailWeight[detailRow + detailU];
 				++insideCount;
+			}
+		}
+	}
+
+	if (insideCount > 0) {
+		constexpr float maxTargetAlpha = 0.995f;
+
+		const auto & targetPixels = matchFront ? frontPixels : sidePixels;
+		// A面のレイに沿ったボクセルひとつの厚み。X方向とZ方向で格子の分割数が違う場合も対応する。
+		const float voxelLength = matchFront
+			? depthSize / volumeDepth
+			: static_cast<float>(width) / volumeWidth;
+
+		std::vector<double> densityPerWeightByColumn(columnCount, 0.0);
+
+		ofLogNotice("cloudModeling")
+			<< "Density reference: "
+			<< (matchFront ? "Layer1 (+Z)" : "Layer2 (+X)")
+			<< ", mean alpha: Layer1=" << frontMeanAlpha
+			<< ", Layer2=" << sideMeanAlpha;
+
+		for (int y = 0; y < volumeHeight; ++y) {
+			const int imageY = height - 1 - y;
+			const std::size_t projectionRow = static_cast<std::size_t>(y) * projectionWidth;
+
+			for (int u = 0; u < projectionWidth; ++u) {
+				const std::size_t columnIndex = projectionRow + u;
+				const int count = occupiedCountByColumn[columnIndex];
+				if (count == 0) {
+					continue;
+				}
+
+				const int imageX = matchFront ? u : sidePixelX[u];
+				// A面に合わせる対象は元の画像アルファ。厳密なアルファ1に必要な密度は無限になるため上限を設ける。
+				const float targetAlpha = ofClamp(
+					targetPixels.getColor(imageX, imageY).a,
+					0.0f, maxTargetAlpha);
+				const float occupiedLength = count * voxelLength;
+
+				// A面の不透明度に必要な、列内の密度の合計。
+				// 透過率は exp(-減衰係数 × 距離 × 密度) に従う。目標から列に必要な密度の総和を逆算する。
+				const double totalDensity = -std::log1p(-static_cast<double>(targetAlpha))
+					/ (static_cast<double>(volumeExtinction) * voxelLength);
+
+				const double weightSum = weightSumByColumn[columnIndex];
+				// 重みの合計で割ると、掛け戻した密度の総和が変わらない。重みがない場合は個数で割って均等に配る。
+				const double divisor = weightSum > 0.0
+					? weightSum
+					: static_cast<double>(count);
+
+				densityPerWeightByColumn[columnIndex] = totalDensity / divisor;
+			}
+		}
+
+		for (int z = 0; z < volumeDepth; ++z) {
+			const std::size_t sliceOffset = static_cast<std::size_t>(z) * sliceSize;
+
+			for (int y = 0; y < volumeHeight; ++y) {
+				const std::size_t voxelRow = sliceOffset + static_cast<std::size_t>(y) * volumeWidth;
+				const std::size_t projectionRow = static_cast<std::size_t>(y) * projectionWidth;
+				const std::size_t detailRow = static_cast<std::size_t>(y) * detailWidth;
+
+				for (int x = 0; x < volumeWidth; ++x) {
+					// 3D配列をXが連続する順序で走査する。空洞を表すゼロはそのまま残し、内部だけ配分後の密度を上書きする。
+					float & density = volumeDensity[voxelRow + x];
+					if (density <= 0.0f) {
+						continue;
+					}
+
+					const int u = matchFront ? x : z;
+					const int detailU = matchFront ? z : x;
+					const std::size_t columnIndex = projectionRow + u;
+
+					const float weight = weightSumByColumn[columnIndex] > 0.0
+						? detailWeight[detailRow + detailU]
+						: 1.0f;
+
+					density = static_cast<float>(
+						densityPerWeightByColumn[columnIndex] * weight);
+				}
 			}
 		}
 	}
@@ -578,12 +1052,14 @@ void ofApp::generateVolume() {
 	glBindTexture(GL_TEXTURE_3D, volumeTexture);
 
 	// まずは補完せず、0または1の密度をそのまま参照する
-	glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-	glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	// 現在はGL_LINEARを使う。表示時は補正後の浮動小数の密度を近隣ボクセル間で補間して参照する。
+	glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
 	glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
 	glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 	glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
 
+	// 密度の並びをX・Y・Zの順でGPUへ渡す。密度補正の値は1を超え得るため、浮動小数の形式で保持する。
 	glTexImage3D(
 		GL_TEXTURE_3D,
 		0,
@@ -616,12 +1092,7 @@ void ofApp::generateVolume() {
 	showVolume = true;
 
 	ofLogNotice("cloudModeling")
-		<< "Volume generation complete: "
-		<< volumeWidth << " x "
-		<< volumeHeight << " x "
-		<< volumeDepth << ", "
-		<< insideCount << " occupied voxels, "
-		<< ofGetElapsedTimeMillis() - startedAt << " ms.";
+		<< "Volume generation complete: ";
 
 	if (insideCount == 0) {
 		ofLogWarning("cloudModeling")
@@ -631,6 +1102,7 @@ void ofApp::generateVolume() {
 }
 
 //--------------------------------------------------------------
+// 確定した密度テクスチャを使い、現在のカメラの各画素に対してボリュームを計算する。
 void ofApp::drawVolume() {
 	if (!volumeReady || !volumeShader.isLoaded()) {
 		return;
@@ -681,17 +1153,14 @@ void ofApp::drawVolume() {
 		inverseViewProjection);
 
 	// 密度場が存在する範囲
-	volumeShader.setUniform3f(
-		"boxMin",
-		-canvasSettings.width * 0.5f,
-		-canvasSettings.height * 0.5f,
-		-volumeMaxHeight);
+	// テクスチャが覆うワールド座標の端を指定する。XとZはキャンバス幅、Yはキャンバス高さに対応する。
+	const float halfWidth = canvasSettings.width * 0.5f;
+	const float halfHeight = canvasSettings.height * 0.5f;
 
 	volumeShader.setUniform3f(
-		"boxMax",
-		canvasSettings.width * 0.5f,
-		canvasSettings.height * 0.5f,
-		volumeMaxHeight);
+		"boxMin", -halfWidth, -halfHeight, -halfWidth);
+	volumeShader.setUniform3f(
+		"boxMax", halfWidth, halfHeight, halfWidth);
 
 	// レイのサンプリング間隔
 	volumeShader.setUniform1f("stepSize", volumeStep);
@@ -705,6 +1174,7 @@ void ofApp::drawVolume() {
 		background.b * 0.8f);
 
 	// 頂点シェーダーが、この矩形を画面全体へ描く。
+	// 実ジオメトリの雲を描く呼び出しではない。画面全体でレイを処理するための矩形を1枚描く。
 	ofDrawRectangle(-1.0f, -1.0f, 2.0f, 2.0f);
 
 	volumeShader.end();
