@@ -1,4 +1,5 @@
 #include "ofApp.h"
+#include "VolumeOptimizer.h"
 
 #include <algorithm>
 #include <cmath>
@@ -799,6 +800,8 @@ void ofApp::generateVolume(bool useOpacity) {
 	// x * y * z個の密度の配列を0.0fで初期化
 	volumeDensity.assign(voxelCount, 0.0f);
 
+	std::vector<bool> carvedMask(voxelCount, false);
+
 	const float depthSize = static_cast<float>(width);
 	std::size_t insideCount = 0;
 	// Zが固定されたXY平面ひとつ分。全体の添字は z * sliceSize + y * volumeWidth + x。
@@ -935,6 +938,8 @@ void ofApp::generateVolume(bool useOpacity) {
 				// この段階の1は内部の印。最終的な光学密度はCarvingを終えてから設定する。
 				volumeDensity[rowOffset + x] = 1.0f;
 
+				carvedMask[rowOffset + x] = true;
+
 				const int u = matchFront ? x : z;
 				const std::size_t columnIndex = static_cast<std::size_t>(y) * projectionWidth + u;
 				++occupiedCountByColumn[columnIndex];
@@ -1023,6 +1028,70 @@ void ofApp::generateVolume(bool useOpacity) {
 				}
 			}
 		}
+	}
+
+	if (insideCount > 0) {
+		const cloudvolume::ProjectionGrid grid {
+			volumeWidth,
+			volumeHeight,
+			volumeDepth,
+			static_cast<double>(width) / volumeWidth,
+			static_cast<double>(depthSize) / volumeDepth,
+			volumeExtinction
+		};
+
+		cloudvolume::ProjectionImages targetAlpha;
+		targetAlpha.front.resize(
+			static_cast<std::size_t>(volumeWidth) * volumeHeight);
+		targetAlpha.side.resize(
+			static_cast<std::size_t>(volumeDepth) * volumeHeight);
+
+		for (int y = 0; y < volumeHeight; ++y) {
+			const int imageY = height - 1 - y;
+
+			for (int x = 0; x < volumeWidth; ++x) {
+				targetAlpha.front[grid.frontIndex(x, y)] = ofClamp(
+					frontPixels.getColor(x, imageY).a, 0.0f, 1.0f);
+			}
+
+			for (int z = 0; z < volumeDepth; ++z) {
+				targetAlpha.side[grid.sideIndex(z, y)] = ofClamp(
+					sidePixels.getColor(sidePixelX[z], imageY).a, 0.0f, 1.0f);
+			}
+		}
+
+		cloudvolume::VolumeOptimizationOptions options;
+		const auto optimizationStartedAt = ofGetElapsedTimeMillis();
+
+		ofLogNotice("cloudModeling")
+			<< "Optimizing volume density. Reference A: "
+			<< (matchFront ? "Layer1 (+Z)" : "Layer2 (+X)");
+
+		const auto logProgress = [matchFront](
+									 const cloudvolume::VolumeOptimizationProgress & progress) {
+			const double mseA = matchFront ? progress.frontMse : progress.sideMse;
+			const double mseB = matchFront ? progress.sideMse : progress.frontMse;
+
+			ofLogNotice("cloudModeling")
+				<< "Iteration " << progress.iteration
+				<< ", MSE A=" << mseA
+				<< ", MSE B=" << mseB
+				<< ", total=" << progress.totalMse()
+				<< ", step=" << progress.stepSize;
+		};
+
+		const auto result = cloudvolume::optimizeVolumeDensity(
+			grid, targetAlpha, carvedMask, volumeDensity, options, logProgress);
+
+		const double finalMseA = matchFront ? result.frontMse : result.sideMse;
+		const double finalMseB = matchFront ? result.sideMse : result.frontMse;
+
+		ofLogNotice("cloudModeling")
+			<< "Optimization finished: " << result.iteration
+			<< " accepted iterations, MSE A=" << finalMseA
+			<< ", MSE B=" << finalMseB
+			<< ", total=" << result.totalMse()
+			<< ", " << ofGetElapsedTimeMillis() - optimizationStartedAt << " ms.";
 	}
 
 	// レイのサンプリング間隔

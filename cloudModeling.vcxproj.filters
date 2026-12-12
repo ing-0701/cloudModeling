@@ -61,6 +61,12 @@
     <ClCompile Include="ofxPaintCore\src\PaintSettings.cpp">
       <Filter>addons\ofxPaintCore\src</Filter>
     </ClCompile>
+    <ClCompile Include="src\VolumeProjection.cpp">
+      <Filter>src</Filter>
+    </ClCompile>
+    <ClCompile Include="src\VolumeOptimizer.cpp">
+      <Filter>src</Filter>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <Filter Include="src">
@@ -166,6 +172,12 @@
     </ClInclude>
     <ClInclude Include="ofxPaintCore\src\LayerList.h">
       <Filter>addons\ofxPaintCore\src</Filter>
+    </ClInclude>
+    <ClInclude Include="src\VolumeProjection.h">
+      <Filter>src</Filter>
+    </ClInclude>
+    <ClInclude Include="src\VolumeOptimizer.h">
+      <Filter>src</Filter>
     </ClInclude>
   </ItemGroup>
   <ItemGroup>
