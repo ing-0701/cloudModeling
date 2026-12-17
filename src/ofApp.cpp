@@ -1,4 +1,5 @@
 #include "ofApp.h"
+#include "VolumeOptimizer.h"
 
 #include <algorithm>
 #include <cmath>
@@ -207,7 +208,9 @@ void ofApp::keyPressed(int key) {
 	const bool isM = key == 'm' || key == 'M' || key == 13;
 	const bool isV = key == 'v' || key == 'V' || key == 22;
 
-	if (ctrl && (isM || isV)) {
+	const bool volumeShortcut = isV && shift;
+
+	if (ctrl && (isM || volumeShortcut)) {
 		// 生成には確定画像を使うため、プレビュー中のストロークがある場合は開始しない。
 		if (editor.paint.isDrawing()) {
 			ofLogWarning("cloudModeling")
@@ -215,13 +218,11 @@ void ofApp::keyPressed(int key) {
 			return;
 		}
 
-		if (isV && shift) {
-			generateVolume(true); // Ctrl+Shift+V
-		} else if (isM) {
+		if (volumeShortcut) {
+			generateVolume(); // Ctrl+Shift+V
+		} else {
 			generateMesh(); // Ctrl+M
 			showVolume = false;
-		} else {
-			generateVolume(false); // Ctrl+V
 		}
 
 		return;
@@ -320,31 +321,6 @@ void ofApp::mouseReleased(int x, int y, int button) {
 		cameraDragButton = -1;
 	}
 	editor.mouseReleased(x, y, button);
-}
-
-//--------------------------------------------------------------
-// ウィンドウにカーソルが入ったときの追加動作はない。
-void ofApp::mouseEntered(int x, int y) {
-}
-
-//--------------------------------------------------------------
-// ウィンドウからカーソルが出たときの追加動作はない。
-void ofApp::mouseExited(int x, int y) {
-}
-
-//--------------------------------------------------------------
-// 現在のキャンバス・3D表示とUIの寸法はsetupで決める。ウィンドウ変更で再配置しない。
-void ofApp::windowResized(int w, int h) {
-}
-
-//--------------------------------------------------------------
-// openFrameworksのメッセージを受ける入口。現在はアプリ独自のメッセージ処理を使っていない。
-void ofApp::gotMessage(ofMessage msg) {
-}
-
-//--------------------------------------------------------------
-// ファイルをドロップしたときの入口。現在は画像の読み込みをここには割り当てていない。
-void ofApp::dragEvent(ofDragInfo dragInfo) {
 }
 
 //--------------------------------------------------------------
@@ -702,12 +678,9 @@ void ofApp::generateMesh() {
 }
 
 //--------------------------------------------------------------
-// 2方向の投影を満たすボクセルを残し、基準面の不透明度を保つように反対面の濃淡で密度を配分する。
-void ofApp::generateVolume(bool useOpacity) {
-	ofLogNotice("cloudModeling")
-		<< (useOpacity
-				   ? "Generating volume: silhouette + opacity."
-				   : "Generating volume: silhouette only.");
+// 3方向の投影を満たすボクセルを残し、A面の不透明度を保つようにB面の濃淡で密度を配分する。
+void ofApp::generateVolume() {
+	ofLogNotice("cloudModeling") << "Generating volume: silhouette + opacity.";
 
 	if (!volumeShader.isLoaded()) {
 		ofLogError("cloudModeling")
@@ -726,7 +699,9 @@ void ofApp::generateVolume(bool useOpacity) {
 	auto & paint = editor.paint;
 	constexpr int frontLayerId = 1; // +Zから見た図
 	constexpr int sideLayerId = 2; // +Xから見た図
+	constexpr int topLayerId = 3; // +Yから見た図
 
+	// 指定したレイヤーを読んで画素情報を指定したpixelsに格納
 	auto readLayer = [&](int layerId, ofFloatPixels & pixels) {
 		if (paint.findLayerIndex(layerId) < 0) {
 			return false;
@@ -746,10 +721,12 @@ void ofApp::generateVolume(bool useOpacity) {
 
 	ofFloatPixels frontPixels;
 	ofFloatPixels sidePixels;
+	ofFloatPixels topPixels;
 	if (!readLayer(frontLayerId, frontPixels)
-		|| !readLayer(sideLayerId, sidePixels)) {
+		|| !readLayer(sideLayerId, sidePixels)
+		|| !readLayer(topLayerId, topPixels)) {
 		ofLogError("cloudModeling")
-			<< "Volume generation requires both Layer1 and Layer2.";
+			<< "Failed to read Layer1, Layer2, or Layer3.";
 		return;
 	}
 
@@ -773,11 +750,24 @@ void ofApp::generateVolume(bool useOpacity) {
 
 	const double frontMeanAlpha = averageNonzeroAlpha(frontPixels);
 	const double sideMeanAlpha = averageNonzeroAlpha(sidePixels);
-	// 同点ならLayer1をA面にする。trueならX,Yを固定してZ方向の密度を補正する。
-	const bool matchFront = frontMeanAlpha <= sideMeanAlpha;
+	const double topMeanAlpha = averageNonzeroAlpha(topPixels);
+	// 一番不透明度が低い面を基準にする
+	// 基準の不透明度が高すぎると密度のアベレージが上がりすぎて白飛びみたいになるから
+	// 同点ならインデックスが若いものをA面にする
+	const double minMeanAlpha = std::min({ frontMeanAlpha, sideMeanAlpha, topMeanAlpha });
+	int referenceSurface;
+	if (minMeanAlpha == frontMeanAlpha) {
+		referenceSurface = 0;
+	} else if (minMeanAlpha == sideMeanAlpha) {
+		referenceSurface = 1;
+	} else {
+		referenceSurface = 2;
+	}
 
+	// ボクセルの分割数
 	volumeWidth = width;
 	volumeHeight = height;
+	volumeDepth = width;
 
 	// この環境のGPUやOpenGLドライバが対応している3Dテクスチャの最大解像度を取得
 	GLint maxTextureSize = 0;
@@ -799,147 +789,167 @@ void ofApp::generateVolume(bool useOpacity) {
 	// x * y * z個の密度の配列を0.0fで初期化
 	volumeDensity.assign(voxelCount, 0.0f);
 
+	// 密度補正の結果存在するボクセルの密度が0になってもcarvingで削られたと誤解しないように
+	// carving結果残ったか否かを記録
+	std::vector<bool> carvedMask(voxelCount, false);
+
 	const float depthSize = static_cast<float>(width);
+
+	// 残存ボクセル数
 	std::size_t insideCount = 0;
 	// Zが固定されたXY平面ひとつ分。全体の添字は z * sliceSize + y * volumeWidth + x。
 	const std::size_t sliceSize = static_cast<std::size_t>(volumeWidth) * volumeHeight;
-	// +Zから見ると横はX、+Xから見ると横はZ。
-	const int projectionWidth = matchFront ? volumeWidth : volumeDepth;
-	const std::size_t columnCount = static_cast<std::size_t>(projectionWidth) * volumeHeight;
-	// A面の1画素から伸びるレイごとに、Carvingで残るボクセルを数える。
+	// +Z, +Yから見ると横はX、+Xから見ると横はZ。
+	int projectionWidth;
+	int projectionHeight;
+	switch (referenceSurface) {
+	case 0:
+		projectionWidth = volumeWidth;
+		projectionHeight = volumeHeight;
+		break;
+	case 1:
+		projectionWidth = volumeDepth;
+		projectionHeight = volumeHeight;
+		break;
+	case 2:
+		projectionWidth = volumeWidth;
+		projectionHeight = volumeDepth;
+		break;
+	}
+	const std::size_t columnCount = static_cast<std::size_t>(projectionWidth) * projectionHeight;
+	// A面の各レイに残されたボクセルの個数
+	// A面の画素数の配列を0で初期化
 	std::vector<int> occupiedCountByColumn(columnCount, 0);
 
-	// Carvingと密度補正で、同じZを同じLayer2の画素に対応させる。
-	std::vector<int> sidePixelX(volumeDepth);
-	for (int z = 0; z < volumeDepth; ++z) {
-		const float distanceFromRight = (z + 0.5f) * depthSize / volumeDepth;
-		sidePixelX[z] = width - 1 - static_cast<int>(distanceFromRight);
+	// referenceSurfaceが0, 1, 2ならば、A面に対応するのはそれぞれLayer1、Layer2、Layer3
+	// B面を作るための準備として画素と縦横比を取得
+	// A面がLayer1ならLayer2を、それ以外ならLayer1をB面にする
+	const ofFloatPixels * detailPixels = nullptr;
+	int detailWidth;
+	int detailHeight;
+	int surface;
+	switch (referenceSurface) {
+	case 0:
+		detailPixels = &sidePixels;
+		detailWidth = volumeDepth;
+		detailHeight = volumeHeight;
+		surface = 1;
+		break;
+	case 1:
+	case 2:
+		detailPixels = &frontPixels;
+		detailWidth = volumeWidth;
+		detailHeight = volumeHeight;
+		surface = 0;
+		break;
 	}
 
-	// matchFrontがtrueならAはLayer1、BはLayer2。
-	// A面の反対側のレイヤーをBとし、Bの画素アルファを各ボクセルに配る密度の重みにする。
-	const auto & detailPixels = matchFront ? sidePixels : frontPixels;
-	const int detailWidth = matchFront ? volumeDepth : volumeWidth;
-
+	// A面以外のdetailPixelsから、値をクランプして座標系を整えた不透明度だけの配列を作る
+	// 一旦0.0fで初期化
 	std::vector<float> detailWeight(
-		static_cast<std::size_t>(detailWidth) * volumeHeight, 0.0f);
-	// A面の同じレイに乗るボクセルでも、B面に投影される位置は異なる。残った位置の重みだけを合計する。
+		static_cast<std::size_t>(detailWidth) * detailHeight, 0.0f);
+	// // A面の各レイについて、Carvingで残ったボクセルに対応するB面の不透明度の総和
+	// 一旦初期化
 	std::vector<double> weightSumByColumn(columnCount, 0.0);
 
-	for (int y = 0; y < volumeHeight; ++y) {
+	// 側面に対応するdetailWeightにdetailPixelsの不透明度を格納
+	// その際、座標系を整えて値をクランプする
+	for (int y = 0; y < detailHeight; ++y) {
 		const int imageY = height - 1 - y;
+
+		// 各y座標における行の先頭インデックス
 		const std::size_t detailRow = static_cast<std::size_t>(y) * detailWidth;
 
 		for (int u = 0; u < detailWidth; ++u) {
-			const int imageX = matchFront ? sidePixelX[u] : u;
+			const int imageX = surface == 1 ? width - 1 - u : u;
 			detailWeight[detailRow + u] = ofClamp(
-				detailPixels.getColor(imageX, imageY).a, 0.0f, 1.0f);
+				detailPixels->getColor(imageX, imageY).a, 0.0f, 1.0f);
 		}
 	}
 
-	// 左端、右端の次の位置、行内で最大のアルファ。左右端の差がピクセル単位の幅になる。
-	struct RowSpan {
-		int first;
-		int end; // 最後に描かれた画素の右端
-		float maxAlpha;
-	};
+	// 当たり判定①
+	// レイヤー3のシルエット内に入っているか
+	std::vector<bool> topInside(static_cast<std::size_t>(volumeDepth) * volumeWidth);
 
-	auto findRowSpan = [width](const ofFloatPixels & pixels, int imageY) {
-		RowSpan span { width, width, 0.0f };
-
-		for (int x = 0; x < width; ++x) {
-			const float alpha = ofClamp(
-				pixels.getColor(x, imageY).a, 0.0f, 1.0f);
-			if (alpha <= 0.0f) {
-				continue;
-			}
-
-			span.first = std::min(span.first, x);
-			span.end = x + 1;
-			span.maxAlpha = std::max(span.maxAlpha, alpha);
+	for (int z = 0; z < volumeDepth; ++z) {
+		const std::size_t topRow = static_cast<std::size_t>(z) * volumeWidth;
+		for (int x = 0; x < volumeWidth; ++x) {
+			topInside[topRow + x] = topPixels.getColor(x, z).a > 0.0f;
 		}
+	}
 
-		return span;
-	};
-
-	std::vector<float> frontAlpha(volumeWidth);
+	// 当たり判定②
+	// レイヤー1の横幅に収まっているか
+	std::vector<bool> frontInside(volumeWidth);
 
 	for (int y = 0; y < volumeHeight; ++y) {
 		const int imageY = height - 1 - y;
-
 		const std::size_t detailRow = static_cast<std::size_t>(y) * detailWidth;
 
-		float frontCenter = 0.0f;
-		float frontHalfWidth = 0.0f;
-		float sideCenter = 0.0f;
-		float sideHalfWidth = 0.0f;
-		// Ctrl+Shift+Vではその高さの最濃画素を幅100%の基準にする。通常のCtrl+Vではアルファの正負だけを使う。
-		float frontAlphaReference = 1.0f;
-		float sideAlphaReference = 1.0f;
-
-		if (useOpacity) {
-			const auto frontSpan = findRowSpan(frontPixels, imageY);
-			const auto sideSpan = findRowSpan(sidePixels, imageY);
-			if (frontSpan.first == frontSpan.end || sideSpan.first == sideSpan.end) {
-				continue;
-			}
-
-			frontAlphaReference = frontSpan.maxAlpha;
-			sideAlphaReference = sideSpan.maxAlpha;
-
-			frontCenter = (frontSpan.first + frontSpan.end) * 0.5f;
-			frontHalfWidth = (frontSpan.end - frontSpan.first) * 0.5f;
-			sideCenter = (sideSpan.first + sideSpan.end) * 0.5f;
-			sideHalfWidth = (sideSpan.end - sideSpan.first) * 0.5f;
-		}
-
 		for (int x = 0; x < volumeWidth; ++x) {
-			// 最も濃い画素を幅を100%残す基準にするためにfrontAlphaReferenceで割る
-			frontAlpha[x] = ofClamp(frontPixels.getColor(x, imageY).a, 0.0f, 1.0f) / frontAlphaReference;
+			frontInside[x] = frontPixels.getColor(x, imageY).a > 0.0f;
 		}
 
-		for (int z = 0; z < volumeDepth; ++z) {
-			// +Zに進むほど、Layer2の画像上では左に進む。
-			const float distanceFromRight = (z + 0.5f) * depthSize / volumeDepth;
-			const int sideX = width - 1 - static_cast<int>(distanceFromRight);
-			const float sideAlpha = ofClamp(sidePixels.getColor(sideX, imageY).a, 0.0f, 1.0f);
-			// 側面図で透明なら、このY・Zに対応するX方向の列はすべて削る。
-			if (sideAlpha <= 0.0f) {
+		for (int z = 0; z < volumeDepth; ++z){
+			const int sideX = width - 1 - z;
+			// 当たり判定その③
+			// レイヤー2のそのピクセルは不透明度を持つか
+			const bool sideInside = sidePixels.getColor(sideX, imageY).a > 0.0f;
+
+			// 透明だったなら、この(y, z)のX方向の列を丸ごと除外
+			if (!sideInside) {
 				continue;
 			}
 
-			// 両方とも画像の横座標で距離を測る。単位はピクセル。
-			const float sideU = depthSize - distanceFromRight;
-			const float distanceZ = std::abs(sideU - sideCenter);
-			// 最も濃い画素を幅を100%残す基準にするためにfrontAlphaReferenceで割る
-			const float allowedHalfWidthX = frontHalfWidth * (sideAlpha / sideAlphaReference);
-
-			const std::size_t rowOffset = (static_cast<std::size_t>(z) * volumeHeight + y) * volumeWidth;
+			// レイヤー3の行の先頭
+			const std::size_t topRow = static_cast<std::size_t>(z) * volumeWidth;
+			// ボクセルの行の先頭
+			const std::size_t rowOffset = static_cast<std::size_t>(z) * sliceSize + static_cast <std::size_t>(y) * volumeWidth;
 
 			for (int x = 0; x < volumeWidth; ++x) {
-				const float alpha = frontAlpha[x];
-				if (alpha <= 0.0f) {
+				if (!frontInside[x] || !topInside[topRow + x]) {
 					continue;
-				}
-
-				if (useOpacity) {
-					const float distanceX = std::abs((x + 0.5f) - frontCenter);
-					const float allowedHalfWidthZ = sideHalfWidth * alpha;
-
-					// 前面図のアルファはZ方向の範囲を、側面図のアルファはX方向の範囲を決める。両方に入る位置だけを残す。
-					if (distanceX > allowedHalfWidthX || distanceZ > allowedHalfWidthZ) {
-						continue;
-					}
 				}
 
 				// この段階の1は内部の印。最終的な光学密度はCarvingを終えてから設定する。
 				volumeDensity[rowOffset + x] = 1.0f;
 
-				const int u = matchFront ? x : z;
-				const std::size_t columnIndex = static_cast<std::size_t>(y) * projectionWidth + u;
+				carvedMask[rowOffset + x] = true;
+
+				// A面画像の横座標と縦座標
+				int u;
+				int v;
+				// B面画像の横座標
+				int detailX;
+
+				switch (referenceSurface) {
+				case 0:
+					u = x;
+					v = y;
+					detailX = z;
+					break;
+				case 1:
+					u = z;
+					v = y;
+					detailX = x;
+					break;
+				case 2:
+					u = x;
+					v = z;
+					detailX = x;
+					break;
+				}
+
+				// A面画像からのレイ
+				// この情報に、側面/上面画像のその列内の位置を足すことでボクセルが一意に定まる
+				const std::size_t columnIndex = static_cast<std::size_t>(v) * projectionWidth + u;
+				// レイ上に残ったボクセルの個数
 				++occupiedCountByColumn[columnIndex];
-				const int detailU = matchFront ? z : x;
-				weightSumByColumn[columnIndex] += detailWeight[detailRow + detailU];
+
+				// A面からのレイごとに、B面の不透明度を合計する
+				// この値を使って、後ほど密度の配分を計算する
+				weightSumByColumn[columnIndex] += detailWeight[detailRow + detailX];
+
 				++insideCount;
 			}
 		}
@@ -948,23 +958,48 @@ void ofApp::generateVolume(bool useOpacity) {
 	if (insideCount > 0) {
 		constexpr float maxTargetAlpha = 0.995f;
 
-		const auto & targetPixels = matchFront ? frontPixels : sidePixels;
-		// A面のレイに沿ったボクセルひとつの厚み。X方向とZ方向で格子の分割数が違う場合も対応する。
-		const float voxelLength = matchFront
-			? depthSize / volumeDepth
-			: static_cast<float>(width) / volumeWidth;
+		// A面のピクセル
+		const ofFloatPixels * targetPixels = nullptr;
 
+		// A面のレイに沿ったボクセル一つの厚み
+		float voxelLength;
+
+		switch (referenceSurface) {
+		case 0:
+			targetPixels = &frontPixels;
+			voxelLength = depthSize / volumeDepth;
+			break;
+		case 1:
+			targetPixels = &sidePixels;
+			voxelLength = static_cast<float>(width) / volumeWidth;
+			break;
+		case 2:
+			targetPixels = &topPixels;
+			voxelLength = static_cast<float>(height) / volumeHeight;
+			break;
+		}
+
+		// A面のピクセルの不透明度から求められた、そのレイに必要な密度の総和(totalDensity)がある
+		// そのレイにおけるB面の不透明度の総和(weightSumByColumn)がある
+		// totalDensity / weightSumByColumnによって、倍率を計算する
+		// 例えばtotalDensity = 10.0, weightSumByColumn = 2.0の時倍率は5倍なので、各ピクセルの不透明度を5倍したら目的の不透明度が得られる
 		std::vector<double> densityPerWeightByColumn(columnCount, 0.0);
 
 		ofLogNotice("cloudModeling")
 			<< "Density reference: "
-			<< (matchFront ? "Layer1 (+Z)" : "Layer2 (+X)")
+			<< referenceSurface
 			<< ", mean alpha: Layer1=" << frontMeanAlpha
-			<< ", Layer2=" << sideMeanAlpha;
+			<< ", Layer2=" << sideMeanAlpha
+			<< ", Layer3=" << topMeanAlpha;
 
-		for (int y = 0; y < volumeHeight; ++y) {
-			const int imageY = height - 1 - y;
-			const std::size_t projectionRow = static_cast<std::size_t>(y) * projectionWidth;
+		for (int v = 0; v < projectionHeight; ++v) {
+			int imageY;
+			if (referenceSurface == 2) {
+				imageY = v;
+			} else {
+				imageY = height - 1 - v;
+			}
+			const std::size_t projectionRow = static_cast<std::size_t>(v) * projectionWidth;
 
 			for (int u = 0; u < projectionWidth; ++u) {
 				const std::size_t columnIndex = projectionRow + u;
@@ -973,24 +1008,31 @@ void ofApp::generateVolume(bool useOpacity) {
 					continue;
 				}
 
-				const int imageX = matchFront ? u : sidePixelX[u];
+				int imageX;
+				if (referenceSurface == 1) {
+					imageX = width - 1 - u;
+				} else {
+					imageX = u;
+				}
+
 				// A面に合わせる対象は元の画像アルファ。厳密なアルファ1に必要な密度は無限になるため上限を設ける。
 				const float targetAlpha = ofClamp(
-					targetPixels.getColor(imageX, imageY).a,
+					targetPixels->getColor(imageX, imageY).a,
 					0.0f, maxTargetAlpha);
-				const float occupiedLength = count * voxelLength;
 
 				// A面の不透明度に必要な、列内の密度の合計。
 				// 透過率は exp(-減衰係数 × 距離 × 密度) に従う。目標から列に必要な密度の総和を逆算する。
-				const double totalDensity = -std::log1p(-static_cast<double>(targetAlpha))
-					/ (static_cast<double>(volumeExtinction) * voxelLength);
+				// 密度の総和 = (-log(1-α) / (減衰係数×距離))
+				const double totalDensity = -std::log1p(-static_cast<double>(targetAlpha)) / (static_cast<double>(volumeExtinction) * voxelLength);
 
 				const double weightSum = weightSumByColumn[columnIndex];
+
 				// 重みの合計で割ると、掛け戻した密度の総和が変わらない。重みがない場合は個数で割って均等に配る。
 				const double divisor = weightSum > 0.0
 					? weightSum
 					: static_cast<double>(count);
 
+				// 密度をA面ピクセルの不透明度に一致させるための倍率
 				densityPerWeightByColumn[columnIndex] = totalDensity / divisor;
 			}
 		}
@@ -999,8 +1041,9 @@ void ofApp::generateVolume(bool useOpacity) {
 			const std::size_t sliceOffset = static_cast<std::size_t>(z) * sliceSize;
 
 			for (int y = 0; y < volumeHeight; ++y) {
+				const int v = referenceSurface == 2 ? z : y;
 				const std::size_t voxelRow = sliceOffset + static_cast<std::size_t>(y) * volumeWidth;
-				const std::size_t projectionRow = static_cast<std::size_t>(y) * projectionWidth;
+				const std::size_t projectionRow = static_cast<std::size_t>(v) * projectionWidth;
 				const std::size_t detailRow = static_cast<std::size_t>(y) * detailWidth;
 
 				for (int x = 0; x < volumeWidth; ++x) {
@@ -1010,19 +1053,87 @@ void ofApp::generateVolume(bool useOpacity) {
 						continue;
 					}
 
-					const int u = matchFront ? x : z;
-					const int detailU = matchFront ? z : x;
+					// A面の横座標
+					const int u = referenceSurface == 1 ? z : x;
+					// B面の横座標
+					const int detailU = referenceSurface == 0 ? z : x;
+					// A面上での座標
 					const std::size_t columnIndex = projectionRow + u;
 
+					// A面をもとに算出した倍率を確認
 					const float weight = weightSumByColumn[columnIndex] > 0.0
 						? detailWeight[detailRow + detailU]
 						: 1.0f;
 
+					// B面の不透明度に倍率をかけてボクセルの密度にする
 					density = static_cast<float>(
 						densityPerWeightByColumn[columnIndex] * weight);
 				}
 			}
 		}
+	}
+
+	// 以下新規処理
+
+	if (insideCount > 0) {
+		const cloudvolume::ProjectionGrid grid {
+			volumeWidth,
+			volumeHeight,
+			volumeDepth,
+			static_cast<double>(width) / volumeWidth,
+			static_cast<double>(depthSize) / volumeDepth,
+			volumeExtinction
+		};
+
+		cloudvolume::ProjectionImages targetAlpha;
+		targetAlpha.front.resize(
+			static_cast<std::size_t>(volumeWidth) * volumeHeight);
+		targetAlpha.side.resize(
+			static_cast<std::size_t>(volumeDepth) * volumeHeight);
+
+		for (int y = 0; y < volumeHeight; ++y) {
+			const int imageY = height - 1 - y;
+
+			for (int x = 0; x < volumeWidth; ++x) {
+				targetAlpha.front[grid.frontIndex(x, y)] = ofClamp(
+					frontPixels.getColor(x, imageY).a, 0.0f, 1.0f);
+			}
+
+			for (int z = 0; z < volumeDepth; ++z) {
+				targetAlpha.side[grid.sideIndex(z, y)] = ofClamp(
+					sidePixels.getColor(width - 1 - z, imageY).a, 0.0f, 1.0f);
+			}
+		}
+
+		cloudvolume::VolumeOptimizationOptions options;
+		const auto optimizationStartedAt = ofGetElapsedTimeMillis();
+
+		ofLogNotice("cloudModeling")
+			<< "Optimizing volume density. Reference A: Layer"
+			<< referenceSurface + 1;
+
+		const auto logProgress = [](
+									 const cloudvolume::VolumeOptimizationProgress & progress) {
+			ofLogNotice("cloudModeling")
+				<< "Iteration " << progress.iteration
+				<< ", MSE Layer1=" << progress.frontMse
+				<< ", MSE Layer2=" << progress.sideMse
+				<< ", total=" << progress.totalMse()
+				<< ", step=" << progress.stepSize;
+		};
+
+		// 新規処理ここまで
+
+		const auto result = cloudvolume::optimizeVolumeDensity(
+			grid, targetAlpha, carvedMask, volumeDensity, options, logProgress);
+
+		ofLogNotice("cloudModeling")
+			<< "Optimization finished: " << result.iteration
+			<< " accepted iterations, MSE Layer1=" << result.frontMse
+			<< ", MSE Layer2=" << result.sideMse
+			<< ", total=" << result.totalMse()
+			<< ", " << ofGetElapsedTimeMillis() - optimizationStartedAt
+			<< " ms.";
 	}
 
 	// レイのサンプリング間隔

@@ -23,11 +23,6 @@ class ofApp : public ofBaseApp{
 		void mouseDragged(int x, int y, int button);
 		void mousePressed(int x, int y, int button);
 		void mouseReleased(int x, int y, int button);
-		void mouseEntered(int x, int y);
-		void mouseExited(int x, int y);
-		void windowResized(int w, int h);
-		void dragEvent(ofDragInfo dragInfo);
-		void gotMessage(ofMessage msg);
 
 		void mouseScrolled(int x, int y, float scrollX, float scrollY);
 		void exit();
@@ -37,7 +32,7 @@ class ofApp : public ofBaseApp{
 		paintcoreui::PaintEditor editor {
 			[] {
 				paintcore::PaintSettings settings;
-				settings.width = 600;
+				settings.width = 450;
 				settings.height = 450;
 				return settings;
 			}()
@@ -74,7 +69,7 @@ class ofApp : public ofBaseApp{
 		// 3Dテクスチャの各軸の分割数。XとYは生成時にキャンバスの寸法から設定する。
 		int volumeWidth = 0;
 		int volumeHeight = 0;
-		int volumeDepth = 600;
+		int volumeDepth = 0;
 
 		// 以前のZ方向の固定半幅。現在のボリュームのZ方向の全幅にはキャンバス幅を使う。
 		float volumeMaxHeight = 100.0f;
@@ -103,8 +98,8 @@ class ofApp : public ofBaseApp{
 		// 画素アルファから閉じた面を生成する。Layer2の有無で頂点の軸と奥行きの求め方を切り替える。
 		void generateMesh();
 
-		// 2視点からボクセルの内外と密度を求める。useOpacityは形状を決める段階で幅を追加制限するかを表す。
-		void generateVolume(bool useOpacity);
+		// レイヤーのシルエットと不透明度からボリュームを生成する。
+		void generateVolume();
 		void drawVolume();
 
 		// 以前のレイヤー一括読み取り用。現在の生成処理は各レイヤーの画像を直接読み取る。

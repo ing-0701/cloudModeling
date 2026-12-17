@@ -246,6 +246,8 @@
     <ClCompile Include="ofxPaintCore\src\PaintEngine.cpp" />
     <ClCompile Include="ofxPaintCore\src\PaintLayer.cpp" />
     <ClCompile Include="ofxPaintCore\src\StrokeSampler.cpp" />
+    <ClCompile Include="src\VolumeOptimizer.cpp" />
+    <ClCompile Include="src\VolumeProjection.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="ofxPaintCore\src\BrushControls.h" />
@@ -275,6 +277,8 @@
     <ClInclude Include="ofxPaintCore\src\PaintEngine.h" />
     <ClInclude Include="ofxPaintCore\src\PaintLayer.h" />
     <ClInclude Include="ofxPaintCore\src\StrokeSampler.h" />
+    <ClInclude Include="src\VolumeOptimizer.h" />
+    <ClInclude Include="src\VolumeProjection.h" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="$(OF_ROOT)\libs\openFrameworksCompiled\project\vs\openframeworksLib.vcxproj">
