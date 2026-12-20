@@ -1073,14 +1073,16 @@ void ofApp::generateVolume() {
 		}
 	}
 
-	// 以下新規処理
+	// 以下未確認
 
 	if (insideCount > 0) {
+		// 今回のグリッドを作成
 		const cloudvolume::ProjectionGrid grid {
 			volumeWidth,
 			volumeHeight,
 			volumeDepth,
 			static_cast<double>(width) / volumeWidth,
+			static_cast<double>(height) / volumeHeight,
 			static_cast<double>(depthSize) / volumeDepth,
 			volumeExtinction
 		};
@@ -1090,6 +1092,8 @@ void ofApp::generateVolume() {
 			static_cast<std::size_t>(volumeWidth) * volumeHeight);
 		targetAlpha.side.resize(
 			static_cast<std::size_t>(volumeDepth) * volumeHeight);
+		targetAlpha.top.resize(
+			static_cast<std::size_t>(volumeDepth) * volumeWidth);
 
 		for (int y = 0; y < volumeHeight; ++y) {
 			const int imageY = height - 1 - y;
@@ -1102,6 +1106,13 @@ void ofApp::generateVolume() {
 			for (int z = 0; z < volumeDepth; ++z) {
 				targetAlpha.side[grid.sideIndex(z, y)] = ofClamp(
 					sidePixels.getColor(width - 1 - z, imageY).a, 0.0f, 1.0f);
+			}
+		}
+
+		for (int z = 0; z < volumeDepth; ++z) {
+			for (int x = 0; x < volumeWidth; ++x) {
+				targetAlpha.top[grid.topIndex(x, z)] = ofClamp(
+					topPixels.getColor(x, z).a, 0.0f, 1.0f);
 			}
 		}
 
@@ -1118,11 +1129,10 @@ void ofApp::generateVolume() {
 				<< "Iteration " << progress.iteration
 				<< ", MSE Layer1=" << progress.frontMse
 				<< ", MSE Layer2=" << progress.sideMse
+				<< ", MSE Layer3=" << progress.topMse
 				<< ", total=" << progress.totalMse()
 				<< ", step=" << progress.stepSize;
 		};
-
-		// 新規処理ここまで
 
 		const auto result = cloudvolume::optimizeVolumeDensity(
 			grid, targetAlpha, carvedMask, volumeDensity, options, logProgress);
@@ -1131,6 +1141,7 @@ void ofApp::generateVolume() {
 			<< "Optimization finished: " << result.iteration
 			<< " accepted iterations, MSE Layer1=" << result.frontMse
 			<< ", MSE Layer2=" << result.sideMse
+			<< ", MSE Layer3=" << result.topMse
 			<< ", total=" << result.totalMse()
 			<< ", " << ofGetElapsedTimeMillis() - optimizationStartedAt
 			<< " ms.";
