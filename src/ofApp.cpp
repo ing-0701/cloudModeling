@@ -29,7 +29,7 @@ void ofApp::setup() {
 	editor.paint.setBrushSettings(settings);
 
 	// UIの配置はcloudModeling側で指定する。
-	const float uiX = editor.paint.canvasWidth + 8.0f;
+	const float uiX = canvasSettings.width + 8.0f;
 	const float backgroundWidth = 140.0f;
 
 	// キャンバスに重ねる3D表示の不透明度。
@@ -70,7 +70,6 @@ void ofApp::setup() {
 		layout.layerAreaBottom() + 16.0f
 	};
 
-	editor.paint.setBackground(ofColor(50, 50, 50));
 	editor.setup(layout);
 
 	cloudStamp = std::make_shared<ofImage>();
@@ -132,7 +131,7 @@ void ofApp::draw() {
 		ofDrawBitmapString(
 			"Failed to load bin/data/cloudTexture1.png",
 			10,
-			editor.paint.canvasHeight + 30);
+			canvasSettings.height + 30);
 
 		ofPopStyle();
 	}
@@ -304,8 +303,8 @@ void ofApp::mousePressed(int x, int y, int button) {
 	// 画像の読み込み失敗で止めるのはキャンバスへの描画。操作欄のボタン類は引き続き使える。
 	const bool insideCanvas = x >= 0
 		&& y >= 0
-		&& x < editor.paint.canvasWidth
-		&& y < editor.paint.canvasHeight;
+		&& x < canvasSettings.width
+		&& y < canvasSettings.height;
 
 	if (insideCanvas && !cloudStampLoaded) {
 		return;

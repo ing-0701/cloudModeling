@@ -28,14 +28,13 @@ class ofApp : public ofBaseApp{
 		void exit();
 
 	private:
-		// ペイントのセッションと操作欄を保持する。内部ラムダではキャンバスの寸法だけを先に指定する。
+		// キャンバスの寸法と初期背景色を指定
 		paintcoreui::PaintEditor editor {
-			[] {
-				paintcore::PaintSettings settings;
-				settings.width = 450;
-				settings.height = 450;
-				return settings;
-			}()
+			paintcore::PaintSettings {
+				.width = 600,
+				.height = 450,
+				.initialBackground = ofColor(50, 50, 50)
+			}
 		};
 
 		// PenとEraserが使う雲のスタンプ画像。ブラシに渡した後も共有所有する。
