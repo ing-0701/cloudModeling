@@ -66,9 +66,24 @@ void ofApp::setup() {
 	layout.backgroundButtonHeight = 22.0f;
 	layout.backgroundHueSize.y = 24.0f;
 	layout.backgroundButtonPosition = {
-		uiX,
-		layout.layerAreaBottom() + 16.0f
+		layout.brushPanelPosition.x + layout.brushPanelWidth + 8.0f,
+		layout.brushPanelPosition.y
 	};
+
+	// 直方体ガイドのUI
+	guideOpacity.setup("3D overlay 2", 0.0f, 0.0f, 1.0f, 256.0f, 24.0f);
+
+	xLength.setup("x length", 200.0f, 50.0f, 500.0f, 256.0f, 24.0f);
+	yLength.setup("y length", 200.0f, 50.0f, 500.0f, 256.0f, 24.0f);
+	zLength.setup("z length", 200.0f, 50.0f, 500.0f, 256.0f, 24.0f);
+
+	// レイヤー一覧の下端から16px空けて配置する
+	const float guideY = layout.layerAreaBottom() + 16.0f;
+
+	guideOpacity.setPosition(uiX, guideY);
+	xLength.setPosition(uiX, guideY + 28.0f);
+	yLength.setPosition(uiX, guideY + 56.0f);
+	zLength.setPosition(uiX, guideY + 84.0f);
 
 	editor.setup(layout);
 
@@ -100,6 +115,12 @@ void ofApp::setup() {
 	s3D.useDepth = true;
 
 	fbo3D.allocate(s3D);
+
+	// 直方体ガイド用の透過FBO
+	guideFbo.allocate(
+		canvasSettings.width,
+		canvasSettings.height,
+		GL_RGBA);
 
 	// 以前の合成画像を受けるバッファ。現在のメッシュとボリュームはレイヤーを個別に読む。
 	mergedFbo.allocate(
@@ -168,6 +189,11 @@ void ofApp::draw() {
 	ofPopStyle();
 	fbo3D.end();
 
+	// ガイドが表示されているときだけFBOを更新する
+	if (guideOpacity > 0.0f) {
+		drawGuideBox();
+	}
+
 	ofPushStyle();
 	ofSetColor(255);
 	fbo3D.draw(0, canvasSettings.height, canvasSettings.width, canvasSettings.height);
@@ -178,10 +204,32 @@ void ofApp::draw() {
 		ofSetColor(255, 255, 255, 255.0f * static_cast<float>(overlayOpacity));
 		fbo3D.draw(0, 0, canvasSettings.width, canvasSettings.height);
 	}
+
+	// 直方体のガイドをキャンバスの最前面に重ねる
+	if (guideOpacity > 0.0f) {
+		ofEnableAlphaBlending();
+		glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+
+		const float alpha = 255.0f * static_cast<float>(guideOpacity);
+		ofSetColor(alpha, alpha, alpha, alpha);
+
+		guideFbo.draw(
+			0, 0,
+			canvasSettings.width,
+			canvasSettings.height);
+
+		ofEnableAlphaBlending();
+	}
+
 	ofPopStyle();
 
 	drawViewGizmo();
 	overlayOpacity.draw();
+
+	guideOpacity.draw();
+	xLength.draw();
+	yLength.draw();
+	zLength.draw();
 }
 
 //--------------------------------------------------------------
@@ -206,6 +254,17 @@ void ofApp::keyPressed(int key) {
 	// 文字の大小と、環境によってCtrlと同時に通知される制御文字の両方を受け付ける。
 	const bool isM = key == 'm' || key == 'M' || key == 13;
 	const bool isV = key == 'v' || key == 'V' || key == 22;
+
+	// V単独でガイドの3面を画像として保存する
+	if (isV && !ctrl && !shift && !ofGetKeyPressed(OF_KEY_ALT)) {
+
+		if (!exportKeyDown) {
+			exportKeyDown = true;
+			exportGuideFaces();
+		}
+
+		return;
+	}
 
 	const bool volumeShortcut = isV && shift;
 
@@ -236,6 +295,10 @@ void ofApp::keyReleased(int key) {
 	if (key == 'x' || key == 'X') axisKeyDown[0] = false;
 	if (key == 'y' || key == 'Y') axisKeyDown[1] = false;
 	if (key == 'z' || key == 'Z') axisKeyDown[2] = false;
+
+	if (key == 'v' || key == 'V' || key == 22) {
+		exportKeyDown = false;
+	}
 }
 
 //--------------------------------------------------------------
@@ -359,6 +422,313 @@ void ofApp::drawViewGizmo() {
 
 	ofPopStyle();
 	ofPopMatrix();
+}
+
+//--------------------------------------------------------------
+void ofApp::drawGuideBox() {
+	guideFbo.begin();
+	ofPushStyle();
+
+	// 背景を完全に透明にする
+	ofClear(0, 0, 0, 0);
+
+	// 雲の3Dビューと同じカメラを使用する
+	camera.begin(
+		ofRectangle(0, 0, canvasSettings.width, canvasSettings.height));
+
+	// スライダーから直方体の寸法を取得
+	const float w = xLength;
+	const float h = yLength;
+	const float d = zLength;
+
+	// 半透明の面を描画
+	ofFill();
+	ofEnableAlphaBlending();
+
+	glBlendFuncSeparate(
+		GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA,
+		GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+
+	// +Z面（青）
+	ofPushMatrix();
+	ofTranslate(0, 0, d / 2);
+	ofSetColor(0, 0, 255, 100);
+	ofDrawRectangle(-w / 2, -h / 2, w, h);
+	ofPopMatrix();
+
+	// +X面（赤）
+	ofPushMatrix();
+	ofTranslate(-w / 2, 0, 0);
+	ofRotateYDeg(90);
+	ofSetColor(255, 0, 0, 100);
+	ofDrawRectangle(-d / 2, -h / 2, d, h);
+	ofPopMatrix();
+
+	// +Y面（緑）
+	ofPushMatrix();
+	ofTranslate(0, -h / 2, 0);
+	ofRotateXDeg(-90);
+	ofSetColor(0, 255, 0, 100);
+	ofDrawRectangle(-w / 2, -d / 2, w, d);
+	ofPopMatrix();
+
+	// 直方体の辺だけを描画する
+	ofNoFill();
+	ofSetColor(255);
+	ofSetLineWidth(2.0f);
+
+	ofDrawBox(
+		0.0f, 0.0f, 0.0f,
+		xLength, yLength, zLength);
+
+	camera.end();
+
+	ofPopStyle();
+	guideFbo.end();
+}
+
+//--------------------------------------------------------------
+// レイヤー4から色を取得する
+// 小数座標に対応する色をバイリニア補間で取得する
+ofFloatColor ofApp::sampleLayerColor(
+	const ofFloatPixels & source,
+	float x,
+	float y) const {
+
+	const int width = static_cast<int>(source.getWidth());
+	const int height = static_cast<int>(source.getHeight());
+
+	// 各ピクセルの中心に座標を合わせる
+	x -= 0.5f;
+	y -= 0.5f;
+
+	const int x0 = static_cast<int>(std::floor(x));
+	const int y0 = static_cast<int>(std::floor(y));
+
+	const int x1 = x0 + 1;
+	const int y1 = y0 + 1;
+
+	// 左上のピクセルからの距離
+	const float tx = x - x0;
+	const float ty = y - y0;
+
+	// キャンバスの外側は透明として扱う
+	auto getPixel = [&](int px, int py) -> ofFloatColor {
+		if (px < 0 || px >= width || py < 0 || py >= height) {
+
+			return ofFloatColor(0, 0, 0, 0);
+		}
+
+		return source.getColor(px, py);
+	};
+
+	// 周囲4ピクセルを取得
+	const auto c00 = getPixel(x0, y0);
+	const auto c10 = getPixel(x1, y0);
+	const auto c01 = getPixel(x0, y1);
+	const auto c11 = getPixel(x1, y1);
+
+	// 横方向に補間
+	const auto top = c00.getLerped(c10, tx);
+	const auto bottom = c01.getLerped(c11, tx);
+
+	// 縦方向に補間
+	return top.getLerped(bottom, ty);
+}
+
+//--------------------------------------------------------------
+// 直方体の1面を正面から見た長方形の画像に変換する
+ofPixels ofApp::extractGuideFace(
+	const ofFloatPixels & source,
+	const glm::vec3 & topLeft,
+	const glm::vec3 & horizontal,
+	const glm::vec3 & vertical) {
+
+	// 出力画像のサイズ
+	const int width = std::max(
+		1, static_cast<int>(std::round(glm::length(horizontal))));
+
+	const int height = std::max(
+		1, static_cast<int>(std::round(glm::length(vertical))));
+
+	// RGBA画像を作成
+	ofPixels result;
+	result.allocate(width, height, OF_PIXELS_RGBA);
+
+	// drawGuideBox()と同じ描画領域
+	const ofRectangle viewport(
+		0, 0,
+		canvasSettings.width,
+		canvasSettings.height);
+
+	for (int y = 0; y < height; ++y) {
+
+		for (int x = 0; x < width; ++x) {
+
+			// ピクセルの中心位置を0～1に正規化
+			const float u = (x + 0.5f) / width;
+			const float v = (y + 0.5f) / height;
+
+			// 直方体表面の3D座標を求める
+			const glm::vec3 worldPos = topLeft
+				+ horizontal * u
+				+ vertical * v;
+
+			// 現在のカメラでキャンバス上の座標に変換
+			const glm::vec3 screenPos = camera.worldToScreen(worldPos, viewport);
+
+			// 描画範囲外は透明にする
+			if (!std::isfinite(screenPos.x)
+				|| !std::isfinite(screenPos.y)
+				|| !std::isfinite(screenPos.z)
+				|| screenPos.z < -1.0f
+				|| screenPos.z > 1.0f
+				|| screenPos.x < 0
+				|| screenPos.x >= viewport.width
+				|| screenPos.y < 0
+				|| screenPos.y >= viewport.height) {
+
+				result.setColor(x, y, ofColor(0, 0, 0, 0));
+				continue;
+			}
+
+			// Layer4の対応する色を取得
+			const ofFloatColor color = sampleLayerColor(
+				source,
+				screenPos.x,
+				screenPos.y);
+
+			// PaintCoreの乗算済みRGBをPNG用に戻す
+			const float alpha = ofClamp(color.a, 0.0f, 1.0f);
+
+			ofColor output(0, 0, 0, 0);
+
+			if (alpha > 0.0f) {
+				output.r = static_cast<unsigned char>(
+					std::round(ofClamp(color.r / alpha, 0.0f, 1.0f) * 255));
+
+				output.g = static_cast<unsigned char>(
+					std::round(ofClamp(color.g / alpha, 0.0f, 1.0f) * 255));
+
+				output.b = static_cast<unsigned char>(
+					std::round(ofClamp(color.b / alpha, 0.0f, 1.0f) * 255));
+
+				output.a = static_cast<unsigned char>(
+					std::round(alpha * 255));
+			}
+
+			result.setColor(x, y, output);
+		}
+	}
+
+	return result;
+}
+
+//--------------------------------------------------------------
+// Layer4の画像を直方体の3面に転写する
+void ofApp::exportGuideFaces() {
+
+	auto & paint = editor.paint;
+
+	constexpr int sourceLayerId = 4;
+
+	// 描画途中の画像は取得しない
+	if (paint.isDrawing()) {
+		ofLogWarning("cloudModeling")
+			<< "Finish drawing before exporting.";
+		return;
+	}
+
+	// Layer4の存在確認
+	if (paint.findLayerIndex(sourceLayerId) < 0) {
+		ofLogWarning("cloudModeling")
+			<< "Layer4 was not found.";
+		return;
+	}
+
+	// 透視投影であることを確認
+	if (camera.getOrtho()) {
+		ofLogWarning("cloudModeling")
+			<< "Perspective projection is required.";
+		return;
+	}
+
+	const float w = xLength;
+	const float h = yLength;
+	const float d = zLength;
+
+	// 直方体の各辺の半分
+	const float hx = w * 0.5f;
+	const float hy = h * 0.5f;
+	const float hz = d * 0.5f;
+
+	// 3面がすべて表側から見える位置か確認
+	const glm::vec3 cameraPos = camera.getGlobalPosition();
+
+	if (cameraPos.x >= -hx || cameraPos.y >= -hy || cameraPos.z <= hz) {
+
+		ofLogWarning("cloudModeling")
+			<< "Move the camera to the -X, -Y, +Z side.";
+		return;
+	}
+
+	// Layer4のFBOから画像を取得
+	const auto & canvas = paint.getLayer(sourceLayerId).canvas;
+
+	if (!canvas.isAllocated()) {
+		ofLogError("cloudModeling")
+			<< "Layer4 canvas is not allocated.";
+		return;
+	}
+
+	ofFloatPixels source;
+	canvas.readToPixels(source);
+
+	if (!source.isAllocated()
+		|| source.getWidth() != canvasSettings.width
+		|| source.getHeight() != canvasSettings.height
+		|| source.getNumChannels() != 4) {
+
+		ofLogError("cloudModeling")
+			<< "Failed to read Layer4.";
+		return;
+	}
+
+	// +Z面（青）
+	ofPixels facePosZ = extractGuideFace(
+		source,
+		glm::vec3(-hx, hy, hz),
+		glm::vec3(w, 0, 0),
+		glm::vec3(0, -h, 0));
+
+	// -X面（赤）
+	ofPixels faceNegX = extractGuideFace(
+		source,
+		glm::vec3(-hx, hy, -hz),
+		glm::vec3(0, 0, d),
+		glm::vec3(0, -h, 0));
+
+	// -Y面（緑）
+	ofPixels faceNegY = extractGuideFace(
+		source,
+		glm::vec3(-hx, -hy, hz),
+		glm::vec3(w, 0, 0),
+		glm::vec3(0, 0, -d));
+
+	// PNGとして保存
+	const bool savedZ = ofSaveImage(facePosZ, "face_posZ.png");
+
+	const bool savedX = ofSaveImage(faceNegX, "face_negX.png");
+
+	const bool savedY = ofSaveImage(faceNegY, "face_negY.png");
+
+	if (savedZ && savedX && savedY) {
+		ofLogNotice("cloudModeling")
+			<< "Exported three guide faces.";
+	} else {
+		ofLogError("cloudModeling")
+			<< "Failed to export guide faces.";
+	}
 }
 
 //--------------------------------------------------------------

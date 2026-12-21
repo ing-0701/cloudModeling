@@ -31,7 +31,7 @@ class ofApp : public ofBaseApp{
 		// キャンバスの寸法と初期背景色を指定
 		paintcoreui::PaintEditor editor {
 			paintcore::PaintSettings {
-				.width = 600,
+				.width = 450,
 				.height = 450,
 				.initialBackground = ofColor(50, 50, 50)
 			}
@@ -58,6 +58,18 @@ class ofApp : public ofBaseApp{
 		ofFbo fbo3D;
 		// キャンバス上に重ねる3D画像の不透明度。
 		ofxFloatSlider overlayOpacity;
+
+		// 直方体のガイドラインを描画するFBO
+		ofFbo guideFbo;
+
+		// 直方体のガイドラインの不透明度
+		ofxFloatSlider guideOpacity;
+
+		// 直方体の各軸方向の長さ
+		ofxFloatSlider xLength;
+		ofxFloatSlider yLength;
+		ofxFloatSlider zLength;
+
 		// 直近のCtrl+Mで生成した頂点・法線・三角形のインデックス。
 		ofMesh mesh;
 
@@ -90,6 +102,29 @@ class ofApp : public ofBaseApp{
 		bool showVolume = false;
 
 		void drawViewGizmo();
+
+		// ガイドラインとなる直方体を描画
+		void drawGuideBox();
+
+		// Layer4の画像を直方体の3面に転写して保存
+		void exportGuideFaces();
+
+		// 直方体の1面を長方形の画像に変換
+		ofPixels extractGuideFace(
+			const ofFloatPixels & source,
+			const glm::vec3 & topLeft,
+			const glm::vec3 & horizontal,
+			const glm::vec3 & vertical);
+
+		// 小数座標から周囲4ピクセルを使って色を取得
+		ofFloatColor sampleLayerColor(
+			const ofFloatPixels & source,
+			float x,
+			float y) const;
+
+		// Vキーのリピートによる連続保存を防ぐ
+		bool exportKeyDown = false;
+
 		void snapCameraToAxis(int axis);
 		// OSのキーリピート中に、同じ軸の表裏を何度も切り替えないための押下状態。
 		bool axisKeyDown[3] = { false, false, false };
