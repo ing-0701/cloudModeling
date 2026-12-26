@@ -66,9 +66,24 @@ void ofApp::setup() {
 	layout.backgroundButtonHeight = 22.0f;
 	layout.backgroundHueSize.y = 24.0f;
 	layout.backgroundButtonPosition = {
-		uiX,
-		layout.layerAreaBottom() + 16.0f
+		layout.brushPanelPosition.x + layout.brushPanelWidth + 8.0f,
+		layout.brushPanelPosition.y
 	};
+
+	// 直方体ガイドのUI
+	guideOpacity.setup("3D overlay 2", 0.0f, 0.0f, 1.0f, 256.0f, 24.0f);
+
+	xLength.setup("x length", 200.0f, 50.0f, 500.0f, 256.0f, 24.0f);
+	yLength.setup("y length", 200.0f, 50.0f, 500.0f, 256.0f, 24.0f);
+	zLength.setup("z length", 200.0f, 50.0f, 500.0f, 256.0f, 24.0f);
+
+	// レイヤー一覧の下端から16px空けて配置する
+	const float guideY = layout.layerAreaBottom() + 16.0f;
+
+	guideOpacity.setPosition(uiX, guideY);
+	xLength.setPosition(uiX, guideY + 28.0f);
+	yLength.setPosition(uiX, guideY + 56.0f);
+	zLength.setPosition(uiX, guideY + 84.0f);
 
 	editor.setup(layout);
 
@@ -100,6 +115,12 @@ void ofApp::setup() {
 	s3D.useDepth = true;
 
 	fbo3D.allocate(s3D);
+
+	// 直方体ガイド用の透過FBO
+	guideFbo.allocate(
+		canvasSettings.width,
+		canvasSettings.height,
+		GL_RGBA);
 
 	// 以前の合成画像を受けるバッファ。現在のメッシュとボリュームはレイヤーを個別に読む。
 	mergedFbo.allocate(
@@ -168,6 +189,11 @@ void ofApp::draw() {
 	ofPopStyle();
 	fbo3D.end();
 
+	// ガイドが表示されているときだけFBOを更新する
+	if (guideOpacity > 0.0f) {
+		drawGuideBox();
+	}
+
 	ofPushStyle();
 	ofSetColor(255);
 	fbo3D.draw(0, canvasSettings.height, canvasSettings.width, canvasSettings.height);
@@ -178,10 +204,32 @@ void ofApp::draw() {
 		ofSetColor(255, 255, 255, 255.0f * static_cast<float>(overlayOpacity));
 		fbo3D.draw(0, 0, canvasSettings.width, canvasSettings.height);
 	}
+
+	// 直方体のガイドをキャンバスの最前面に重ねる
+	if (guideOpacity > 0.0f) {
+		ofEnableAlphaBlending();
+		glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+
+		const float alpha = 255.0f * static_cast<float>(guideOpacity);
+		ofSetColor(alpha, alpha, alpha, alpha);
+
+		guideFbo.draw(
+			0, 0,
+			canvasSettings.width,
+			canvasSettings.height);
+
+		ofEnableAlphaBlending();
+	}
+
 	ofPopStyle();
 
 	drawViewGizmo();
 	overlayOpacity.draw();
+
+	guideOpacity.draw();
+	xLength.draw();
+	yLength.draw();
+	zLength.draw();
 }
 
 //--------------------------------------------------------------
@@ -207,9 +255,20 @@ void ofApp::keyPressed(int key) {
 	const bool isM = key == 'm' || key == 'M' || key == 13;
 	const bool isV = key == 'v' || key == 'V' || key == 22;
 
-	const bool volumeShortcut = isV && shift;
+	// V単独でガイドの3面を画像として保存する
+	if (isV && !ctrl && !shift && !ofGetKeyPressed(OF_KEY_ALT)) {
 
-	if (ctrl && (isM || volumeShortcut)) {
+		if (!exportKeyDown) {
+			exportKeyDown = true;
+			exportGuideFaces();
+		}
+
+		return;
+	}
+
+	const bool volumeShortcut = isV && shift && !ctrl && !ofGetKeyPressed(OF_KEY_ALT);
+
+	if ((ctrl && isM) || volumeShortcut) {
 		// 生成には確定画像を使うため、プレビュー中のストロークがある場合は開始しない。
 		if (editor.paint.isDrawing()) {
 			ofLogWarning("cloudModeling")
@@ -218,7 +277,10 @@ void ofApp::keyPressed(int key) {
 		}
 
 		if (volumeShortcut) {
-			generateVolume(); // Ctrl+Shift+V
+			if (!exportKeyDown) {
+				exportKeyDown = true;
+				generateVolume(); // Shift+V
+			}
 		} else {
 			generateMesh(); // Ctrl+M
 			showVolume = false;
@@ -236,6 +298,10 @@ void ofApp::keyReleased(int key) {
 	if (key == 'x' || key == 'X') axisKeyDown[0] = false;
 	if (key == 'y' || key == 'Y') axisKeyDown[1] = false;
 	if (key == 'z' || key == 'Z') axisKeyDown[2] = false;
+
+	if (key == 'v' || key == 'V' || key == 22) {
+		exportKeyDown = false;
+	}
 }
 
 //--------------------------------------------------------------
@@ -359,6 +425,597 @@ void ofApp::drawViewGizmo() {
 
 	ofPopStyle();
 	ofPopMatrix();
+}
+
+//--------------------------------------------------------------
+void ofApp::drawGuideBox() {
+	guideFbo.begin();
+	ofPushStyle();
+
+	// 背景を完全に透明にする
+	ofClear(0, 0, 0, 0);
+
+	// 雲の3Dビューと同じカメラを使用する
+	camera.begin(
+		ofRectangle(0, 0, canvasSettings.width, canvasSettings.height));
+
+	// スライダーから直方体の寸法を取得
+	const float w = xLength;
+	const float h = yLength;
+	const float d = zLength;
+
+	// 半透明の面を描画
+	ofFill();
+	ofEnableAlphaBlending();
+
+	glBlendFuncSeparate(
+		GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA,
+		GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+
+	// +Z面（青）
+	ofPushMatrix();
+	ofTranslate(0, 0, d / 2);
+	ofSetColor(0, 0, 255, 100);
+	ofDrawRectangle(-w / 2, -h / 2, w, h);
+	ofPopMatrix();
+
+	// +X面（赤）
+	ofPushMatrix();
+	ofTranslate(-w / 2, 0, 0);
+	ofRotateYDeg(90);
+	ofSetColor(255, 0, 0, 100);
+	ofDrawRectangle(-d / 2, -h / 2, d, h);
+	ofPopMatrix();
+
+	// +Y面（緑）
+	ofPushMatrix();
+	ofTranslate(0, -h / 2, 0);
+	ofRotateXDeg(-90);
+	ofSetColor(0, 255, 0, 100);
+	ofDrawRectangle(-w / 2, -d / 2, w, d);
+	ofPopMatrix();
+
+	// 直方体の辺だけを描画する
+	ofNoFill();
+	ofSetColor(255);
+	ofSetLineWidth(2.0f);
+
+	ofDrawBox(
+		0.0f, 0.0f, 0.0f,
+		xLength, yLength, zLength);
+
+	camera.end();
+
+	ofPopStyle();
+	guideFbo.end();
+}
+
+//--------------------------------------------------------------
+// レイヤー4から色を取得する
+// 小数座標に対応する色をバイリニア補間で取得する
+ofFloatColor ofApp::sampleLayerColor(
+	const ofFloatPixels & source,
+	float x,
+	float y) const {
+
+	const int width = static_cast<int>(source.getWidth());
+	const int height = static_cast<int>(source.getHeight());
+
+	// 各ピクセルの中心に座標を合わせる
+	x -= 0.5f;
+	y -= 0.5f;
+
+	const int x0 = static_cast<int>(std::floor(x));
+	const int y0 = static_cast<int>(std::floor(y));
+
+	const int x1 = x0 + 1;
+	const int y1 = y0 + 1;
+
+	// 左上のピクセルからの距離
+	const float tx = x - x0;
+	const float ty = y - y0;
+
+	// キャンバスの外側は透明として扱う
+	auto getPixel = [&](int px, int py) -> ofFloatColor {
+		if (px < 0 || px >= width || py < 0 || py >= height) {
+
+			return ofFloatColor(0, 0, 0, 0);
+		}
+
+		return source.getColor(px, py);
+	};
+
+	// 周囲4ピクセルを取得
+	const auto c00 = getPixel(x0, y0);
+	const auto c10 = getPixel(x1, y0);
+	const auto c01 = getPixel(x0, y1);
+	const auto c11 = getPixel(x1, y1);
+
+	// 横方向に補間
+	const auto top = c00.getLerped(c10, tx);
+	const auto bottom = c01.getLerped(c11, tx);
+
+	// 縦方向に補間
+	return top.getLerped(bottom, ty);
+}
+
+//--------------------------------------------------------------
+// 直方体の1面を正面から見た長方形の画像に変換する
+ofPixels ofApp::extractGuideFace(
+	const ofFloatPixels & source,
+	const glm::vec3 & topLeft,
+	const glm::vec3 & horizontal,
+	const glm::vec3 & vertical) {
+
+	// 出力画像のサイズ
+	const int width = std::max(
+		1, static_cast<int>(std::round(glm::length(horizontal))));
+
+	const int height = std::max(
+		1, static_cast<int>(std::round(glm::length(vertical))));
+
+	// RGBA画像を作成
+	ofPixels result;
+	result.allocate(width, height, OF_PIXELS_RGBA);
+
+	// drawGuideBox()と同じ描画領域
+	const ofRectangle viewport(
+		0, 0,
+		canvasSettings.width,
+		canvasSettings.height);
+
+	for (int y = 0; y < height; ++y) {
+
+		for (int x = 0; x < width; ++x) {
+
+			// ピクセルの中心位置を0～1に正規化
+			const float u = (x + 0.5f) / width;
+			const float v = (y + 0.5f) / height;
+
+			// 直方体表面の3D座標を求める
+			const glm::vec3 worldPos = topLeft
+				+ horizontal * u
+				+ vertical * v;
+
+			// 現在のカメラでキャンバス上の座標に変換
+			const glm::vec3 screenPos = camera.worldToScreen(worldPos, viewport);
+
+			// 描画範囲外は透明にする
+			if (!std::isfinite(screenPos.x)
+				|| !std::isfinite(screenPos.y)
+				|| !std::isfinite(screenPos.z)
+				|| screenPos.z < -1.0f
+				|| screenPos.z > 1.0f
+				|| screenPos.x < 0
+				|| screenPos.x >= viewport.width
+				|| screenPos.y < 0
+				|| screenPos.y >= viewport.height) {
+
+				result.setColor(x, y, ofColor(0, 0, 0, 0));
+				continue;
+			}
+
+			// Layer4の対応する色を取得
+			const ofFloatColor color = sampleLayerColor(
+				source,
+				screenPos.x,
+				screenPos.y);
+
+			// PaintCoreの乗算済みRGBをPNG用に戻す
+			const float alpha = ofClamp(color.a, 0.0f, 1.0f);
+
+			ofColor output(0, 0, 0, 0);
+
+			if (alpha > 0.0f) {
+				output.r = static_cast<unsigned char>(
+					std::round(ofClamp(color.r / alpha, 0.0f, 1.0f) * 255));
+
+				output.g = static_cast<unsigned char>(
+					std::round(ofClamp(color.g / alpha, 0.0f, 1.0f) * 255));
+
+				output.b = static_cast<unsigned char>(
+					std::round(ofClamp(color.b / alpha, 0.0f, 1.0f) * 255));
+
+				output.a = static_cast<unsigned char>(
+					std::round(alpha * 255));
+			}
+
+			result.setColor(x, y, output);
+		}
+	}
+
+	return result;
+}
+
+//--------------------------------------------------------------
+// Layer4の画像を直方体の3面に転写する
+void ofApp::exportGuideFaces() {
+
+	auto & paint = editor.paint;
+
+	constexpr int sourceLayerId = 4;
+
+	// 描画途中の画像は取得しない
+	if (paint.isDrawing()) {
+		ofLogWarning("cloudModeling")
+			<< "Finish drawing before exporting.";
+		return;
+	}
+
+	// Layer4の存在確認
+	if (paint.findLayerIndex(sourceLayerId) < 0) {
+		ofLogWarning("cloudModeling")
+			<< "Layer4 was not found.";
+		return;
+	}
+
+	// 透視投影であることを確認
+	if (camera.getOrtho()) {
+		ofLogWarning("cloudModeling")
+			<< "Perspective projection is required.";
+		return;
+	}
+
+	const float w = xLength;
+	const float h = yLength;
+	const float d = zLength;
+
+	// 直方体の各辺の半分
+	const float hx = w * 0.5f;
+	const float hy = h * 0.5f;
+	const float hz = d * 0.5f;
+
+	// 3面がすべて表側から見える位置か確認
+	const glm::vec3 cameraPos = camera.getGlobalPosition();
+
+	if (cameraPos.x >= -hx || cameraPos.y >= -hy || cameraPos.z <= hz) {
+
+		ofLogWarning("cloudModeling")
+			<< "Move the camera to the -X, -Y, +Z side.";
+		return;
+	}
+
+	// Layer4のFBOから画像を取得
+	const auto & canvas = paint.getLayer(sourceLayerId).canvas;
+
+	if (!canvas.isAllocated()) {
+		ofLogError("cloudModeling")
+			<< "Layer4 canvas is not allocated.";
+		return;
+	}
+
+	ofFloatPixels source;
+	canvas.readToPixels(source);
+
+	if (!source.isAllocated()
+		|| source.getWidth() != canvasSettings.width
+		|| source.getHeight() != canvasSettings.height
+		|| source.getNumChannels() != 4) {
+
+		ofLogError("cloudModeling")
+			<< "Failed to read Layer4.";
+		return;
+	}
+
+	// +Z面（青）
+	ofPixels facePosZ = extractGuideFace(
+		source,
+		glm::vec3(-hx, hy, hz),
+		glm::vec3(w, 0, 0),
+		glm::vec3(0, -h, 0));
+
+	// -X面（赤）
+	ofPixels faceNegX = extractGuideFace(
+		source,
+		glm::vec3(-hx, hy, -hz),
+		glm::vec3(0, 0, d),
+		glm::vec3(0, -h, 0));
+
+	// -Y面（緑）
+	ofPixels faceNegY = extractGuideFace(
+		source,
+		glm::vec3(-hx, -hy, hz),
+		glm::vec3(w, 0, 0),
+		glm::vec3(0, 0, -d));
+
+	// 補正前の画像を保存する
+	const bool savedX = ofSaveImage(
+		faceNegX, "face_negX.png");
+
+	const bool savedY = ofSaveImage(
+		faceNegY, "face_negY.png");
+
+	const bool savedZ = ofSaveImage(
+		facePosZ, "face_posZ.png");
+
+	if (!savedX || !savedY || !savedZ) {
+		ofLogError("cloudModeling")
+			<< "Failed to export original guide faces.";
+		return;
+	}
+
+	// 見切れた輪郭を補正する
+	// 引数は画像、左右反転、上下反転の順
+	ofPixels correctedX = restoreFaceContour(
+		faceNegX, false, false);
+
+	ofPixels correctedY = restoreFaceContour(
+		faceNegY, true, true);
+
+	ofPixels correctedZ = restoreFaceContour(
+		facePosZ, true, false);
+
+	// 3枚すべての補正に成功したか確認する
+	if (!correctedX.isAllocated()
+		|| !correctedY.isAllocated()
+		|| !correctedZ.isAllocated()) {
+
+		ofLogWarning("cloudModeling")
+			<< "Failed to restore guide face contours. "
+			<< "Corrected files were not updated.";
+
+		return;
+	}
+
+	// リサイズ前の寸法を確認する
+	ofLogNotice("cloudModeling")
+		<< "Restored X: "
+		<< correctedX.getWidth() << " x "
+		<< correctedX.getHeight();
+
+	ofLogNotice("cloudModeling")
+		<< "Restored Y: "
+		<< correctedY.getWidth() << " x "
+		<< correctedY.getHeight();
+
+	ofLogNotice("cloudModeling")
+		<< "Restored Z: "
+		<< correctedZ.getWidth() << " x "
+		<< correctedZ.getHeight();
+
+	// 3枚の寸法を一致させる
+	alignFaceSizes(
+		correctedX,
+		correctedY,
+		correctedZ);
+
+	// 補正後の画像を別名で保存する
+	const bool savedCorrectedX = ofSaveImage(
+		correctedX, "face_negX_corrected.png");
+
+	const bool savedCorrectedY = ofSaveImage(
+		correctedY, "face_negY_corrected.png");
+
+	const bool savedCorrectedZ = ofSaveImage(
+		correctedZ, "face_posZ_corrected.png");
+
+	if (savedCorrectedX && savedCorrectedY && savedCorrectedZ) {
+		ofLogNotice("cloudModeling")
+			<< "Exported six guide face images.";
+	} else {
+		ofLogError("cloudModeling")
+			<< "Failed to export corrected guide faces.";
+	}
+}
+
+//--------------------------------------------------------------
+// 見切れた輪郭を点対称に複製して補完する
+ofPixels ofApp::restoreFaceContour(
+	ofPixels source,
+	bool flipX,
+	bool flipY) const {
+
+	if (!source.isAllocated()) {
+		return {};
+	}
+
+	// 見切れている辺を右辺と下辺に統一する
+	// mirror()の引数は上下反転、左右反転の順
+	source.mirror(flipY, flipX);
+
+	const int width = static_cast<int>(source.getWidth());
+	const int height = static_cast<int>(source.getHeight());
+
+	// 境界点AのY座標
+	int ay = 0;
+
+	// 右辺を上から下に走査する
+	while (ay < height
+		&& source.getColor(width - 1, ay).a == 0) {
+
+		++ay;
+	}
+
+	// 境界点BのX座標
+	int bx = 0;
+
+	// 下辺を左から右に走査する
+	while (bx < width
+		&& source.getColor(bx, height - 1).a == 0) {
+
+		++bx;
+	}
+
+	// 境界点を取得できなかった場合や、
+	// ABが横線・縦線・一点になる場合は補正できない
+	if (ay >= height - 1 || bx >= width - 1) {
+		ofLogWarning("cloudModeling")
+			<< "Failed to find valid contour endpoints.";
+		return {};
+	}
+
+	// 境界点A、Bの残りの座標
+	const int ax = width - 1;
+	const int by = height - 1;
+
+	// 点対称の中心座標を2倍したもの
+	const int sumX = ax + bx;
+	const int sumY = ay + by;
+
+	// 反転後の画像が元画像の範囲外に出ても収まるようにする
+	ofPixels result;
+	result.allocate(sumX + 1, sumY + 1, OF_PIXELS_RGBA);
+	result.set(0);
+
+	// 後で余白を削除するための外接矩形
+	int minX = sumX + 1;
+	int minY = sumY + 1;
+	int maxX = -1;
+	int maxY = -1;
+
+	for (int y = 0; y < height; ++y) {
+		for (int x = 0; x < width; ++x) {
+
+			// 直線ABに対して右下側の画素を除外する
+			const int side = (x - bx) * (by - ay)
+				+ (y - by) * (ax - bx);
+
+			if (side > 0) {
+				continue;
+			}
+
+			const ofColor color = source.getColor(x, y);
+
+			// 透明な画素は無視する
+			if (color.a == 0) {
+				continue;
+			}
+
+			// 線分ABの中点に対する点対称の座標
+			const int mirrorX = sumX - x;
+			const int mirrorY = sumY - y;
+
+			// 境界線上で重なった場合は不透明度の高い方を採用
+			if (color.a > result.getColor(x, y).a) {
+				result.setColor(x, y, color);
+			}
+
+			if (color.a > result.getColor(mirrorX, mirrorY).a) {
+				result.setColor(mirrorX, mirrorY, color);
+			}
+
+			// 外接矩形を更新する
+			minX = std::min({ minX, x, mirrorX });
+			minY = std::min({ minY, y, mirrorY });
+			maxX = std::max({ maxX, x, mirrorX });
+			maxY = std::max({ maxY, y, mirrorY });
+		}
+	}
+
+	// 残った画素がない場合
+	if (maxX < minX || maxY < minY) {
+		return {};
+	}
+
+	// 雲の外接矩形に合わせて余白を削除する
+	result.crop(
+		minX,
+		minY,
+		maxX - minX + 1,
+		maxY - minY + 1);
+
+	// 元画像の向きに戻す
+	result.mirror(flipY, flipX);
+
+	return result;
+}
+
+//--------------------------------------------------------------
+// 3枚の画像の寸法を共通の直方体に合わせる
+void ofApp::alignFaceSizes(
+	ofPixels & faceX,
+	ofPixels & faceY,
+	ofPixels & faceZ) const {
+
+	const int xWidth = static_cast<int>(faceX.getWidth());
+	const int xHeight = static_cast<int>(faceX.getHeight());
+
+	const int yWidth = static_cast<int>(faceY.getWidth());
+	const int yHeight = static_cast<int>(faceY.getHeight());
+
+	const int zWidth = static_cast<int>(faceZ.getWidth());
+	const int zHeight = static_cast<int>(faceZ.getHeight());
+
+	// 各軸の寸法の不一致量
+	const int diffX = std::abs(yWidth - zWidth);
+	const int diffY = std::abs(xHeight - zHeight);
+	const int diffZ = std::abs(xWidth - yHeight);
+
+	// 各画像を基準にしたときの変化量
+	const int costX = diffY + diffZ;
+	const int costY = diffX + diffZ;
+	const int costZ = diffX + diffY;
+
+	// 補正後の直方体の各軸の長さ
+	int sizeX;
+	int sizeY;
+	int sizeZ;
+
+	// 2つの寸法の平均を四捨五入する
+	const auto averageSize = [](int a, int b) {
+		return static_cast<int>(std::round((a + b) * 0.5));
+	};
+
+	// 同点の場合はX、Y、Zの順に優先する
+	if (costX <= costY && costX <= costZ) {
+
+		// 画像Xを基準にする
+		sizeX = averageSize(yWidth, zWidth);
+		sizeY = xHeight;
+		sizeZ = xWidth;
+
+		ofLogNotice("cloudModeling")
+			<< "Reference face: X";
+
+	} else if (costY <= costZ) {
+
+		// 画像Yを基準にする
+		sizeX = yWidth;
+		sizeY = averageSize(xHeight, zHeight);
+		sizeZ = yHeight;
+
+		ofLogNotice("cloudModeling")
+			<< "Reference face: Y";
+
+	} else {
+
+		// 画像Zを基準にする
+		sizeX = zWidth;
+		sizeY = zHeight;
+		sizeZ = averageSize(xWidth, yHeight);
+
+		ofLogNotice("cloudModeling")
+			<< "Reference face: Z";
+	}
+
+	// oF標準の画像リサイズ機能を使用する
+	const auto resizeFace = [](
+								ofPixels & pixels,
+								int width,
+								int height) {
+		if (pixels.getWidth() == width
+			&& pixels.getHeight() == height) {
+			return;
+		}
+
+		ofImage image;
+		image.setUseTexture(false);
+		image.setFromPixels(pixels);
+		image.resize(width, height);
+
+		pixels = image.getPixels();
+	};
+
+	// 各画像の座標系に合わせてリサイズ
+	resizeFace(faceX, sizeZ, sizeY);
+	resizeFace(faceY, sizeX, sizeZ);
+	resizeFace(faceZ, sizeX, sizeY);
+
+	ofLogNotice("cloudModeling")
+		<< "Aligned box size: "
+		<< sizeX << " x "
+		<< sizeY << " x "
+		<< sizeZ;
 }
 
 //--------------------------------------------------------------
@@ -687,47 +1344,61 @@ void ofApp::generateVolume() {
 		return;
 	}
 
-	const int width = canvasSettings.width;
-	const int height = canvasSettings.height;
+	// 補正済みのPNG画像を読み込む
+	auto readFace = [](const std::string & path, ofFloatPixels & pixels) {
+		ofPixels image;
 
-	if (width < 2 || height < 2) {
-		ofLogError("cloudModeling") << "Volume generation failed: invalid canvas size.";
-		return;
-	}
+		if (!ofLoadImage(image, path)
+			|| !image.isAllocated()
+			|| image.getNumChannels() != 4) {
 
-	auto & paint = editor.paint;
-	constexpr int frontLayerId = 1; // +Zから見た図
-	constexpr int sideLayerId = 2; // +Xから見た図
-	constexpr int topLayerId = 3; // +Yから見た図
+			ofLogError("cloudModeling")
+				<< "Failed to load " << path;
 
-	// 指定したレイヤーを読んで画素情報を指定したpixelsに格納
-	auto readLayer = [&](int layerId, ofFloatPixels & pixels) {
-		if (paint.findLayerIndex(layerId) < 0) {
 			return false;
 		}
 
-		const auto & canvas = paint.getLayer(layerId).canvas;
-		if (!canvas.isAllocated()) {
-			return false;
-		}
+		// 画像座標系をボクセル座標系に合わせる
+		image.mirror(true, false);
 
-		canvas.readToPixels(pixels);
-		return pixels.isAllocated()
-			&& pixels.getWidth() == width
-			&& pixels.getHeight() == height
-			&& pixels.getNumChannels() == 4;
+		// 0~255の画素値を0.0~1.0に変換
+		pixels = image;
+
+		return true;
 	};
 
 	ofFloatPixels frontPixels;
 	ofFloatPixels sidePixels;
 	ofFloatPixels topPixels;
-	if (!readLayer(frontLayerId, frontPixels)
-		|| !readLayer(sideLayerId, sidePixels)
-		|| !readLayer(topLayerId, topPixels)) {
-		ofLogError("cloudModeling")
-			<< "Failed to read Layer1, Layer2, or Layer3.";
+
+	if (!readFace("face_posZ_corrected.png", frontPixels)
+		|| !readFace("face_negX_corrected.png", sidePixels)
+		|| !readFace("face_negY_corrected.png", topPixels)) {
 		return;
 	}
+
+	// 画像からボリュームの各軸の長さを取得
+	const int width = static_cast<int>(frontPixels.getWidth());
+	const int height = static_cast<int>(frontPixels.getHeight());
+	const int depth = static_cast<int>(sidePixels.getWidth());
+
+	// 3枚の画像の寸法の整合性を確認
+	if (width < 1 || height < 1 || depth < 1
+		|| sidePixels.getHeight() != frontPixels.getHeight()
+		|| topPixels.getWidth() != frontPixels.getWidth()
+		|| topPixels.getHeight() != sidePixels.getWidth()) {
+
+		ofLogError("cloudModeling")
+			<< "Invalid corrected face dimensions.";
+
+		return;
+	}
+
+	ofLogNotice("cloudModeling")
+		<< "Volume size: "
+		<< width << " x "
+		<< height << " x "
+		<< depth;
 
 	// 形の外側の透明画素を平均に混ぜない。平均値は密度の基準にする視点の選択だけに使う。
 	auto averageNonzeroAlpha = [](const ofFloatPixels & pixels) {
@@ -766,7 +1437,7 @@ void ofApp::generateVolume() {
 	// ボクセルの分割数
 	volumeWidth = width;
 	volumeHeight = height;
-	volumeDepth = width;
+	volumeDepth = depth;
 
 	// この環境のGPUやOpenGLドライバが対応している3Dテクスチャの最大解像度を取得
 	GLint maxTextureSize = 0;
@@ -792,7 +1463,7 @@ void ofApp::generateVolume() {
 	// carving結果残ったか否かを記録
 	std::vector<bool> carvedMask(voxelCount, false);
 
-	const float depthSize = static_cast<float>(width);
+	const float depthSize = static_cast<float>(depth);
 
 	// 残存ボクセル数
 	std::size_t insideCount = 0;
@@ -826,20 +1497,17 @@ void ofApp::generateVolume() {
 	const ofFloatPixels * detailPixels = nullptr;
 	int detailWidth;
 	int detailHeight;
-	int surface;
 	switch (referenceSurface) {
 	case 0:
 		detailPixels = &sidePixels;
 		detailWidth = volumeDepth;
 		detailHeight = volumeHeight;
-		surface = 1;
 		break;
 	case 1:
 	case 2:
 		detailPixels = &frontPixels;
 		detailWidth = volumeWidth;
 		detailHeight = volumeHeight;
-		surface = 0;
 		break;
 	}
 
@@ -854,15 +1522,11 @@ void ofApp::generateVolume() {
 	// 側面に対応するdetailWeightにdetailPixelsの不透明度を格納
 	// その際、座標系を整えて値をクランプする
 	for (int y = 0; y < detailHeight; ++y) {
-		const int imageY = height - 1 - y;
-
-		// 各y座標における行の先頭インデックス
 		const std::size_t detailRow = static_cast<std::size_t>(y) * detailWidth;
 
 		for (int u = 0; u < detailWidth; ++u) {
-			const int imageX = surface == 1 ? width - 1 - u : u;
 			detailWeight[detailRow + u] = ofClamp(
-				detailPixels->getColor(imageX, imageY).a, 0.0f, 1.0f);
+				detailPixels->getColor(u, y).a, 0.0f, 1.0f);
 		}
 	}
 
@@ -882,18 +1546,16 @@ void ofApp::generateVolume() {
 	std::vector<bool> frontInside(volumeWidth);
 
 	for (int y = 0; y < volumeHeight; ++y) {
-		const int imageY = height - 1 - y;
 		const std::size_t detailRow = static_cast<std::size_t>(y) * detailWidth;
 
 		for (int x = 0; x < volumeWidth; ++x) {
-			frontInside[x] = frontPixels.getColor(x, imageY).a > 0.0f;
+			frontInside[x] = frontPixels.getColor(x, y).a > 0.0f;
 		}
 
 		for (int z = 0; z < volumeDepth; ++z){
-			const int sideX = width - 1 - z;
 			// 当たり判定その③
 			// レイヤー2のそのピクセルは不透明度を持つか
-			const bool sideInside = sidePixels.getColor(sideX, imageY).a > 0.0f;
+			const bool sideInside = sidePixels.getColor(z, y).a > 0.0f;
 
 			// 透明だったなら、この(y, z)のX方向の列を丸ごと除外
 			if (!sideInside) {
@@ -987,17 +1649,11 @@ void ofApp::generateVolume() {
 		ofLogNotice("cloudModeling")
 			<< "Density reference: "
 			<< referenceSurface
-			<< ", mean alpha: Layer1=" << frontMeanAlpha
-			<< ", Layer2=" << sideMeanAlpha
-			<< ", Layer3=" << topMeanAlpha;
+			<< ", mean alpha: +Z=" << frontMeanAlpha
+			<< ", -X=" << sideMeanAlpha
+			<< ", -Y=" << topMeanAlpha;
 
 		for (int v = 0; v < projectionHeight; ++v) {
-			int imageY;
-			if (referenceSurface == 2) {
-				imageY = v;
-			} else {
-				imageY = height - 1 - v;
-			}
 			const std::size_t projectionRow = static_cast<std::size_t>(v) * projectionWidth;
 
 			for (int u = 0; u < projectionWidth; ++u) {
@@ -1007,16 +1663,9 @@ void ofApp::generateVolume() {
 					continue;
 				}
 
-				int imageX;
-				if (referenceSurface == 1) {
-					imageX = width - 1 - u;
-				} else {
-					imageX = u;
-				}
-
 				// A面に合わせる対象は元の画像アルファ。厳密なアルファ1に必要な密度は無限になるため上限を設ける。
 				const float targetAlpha = ofClamp(
-					targetPixels->getColor(imageX, imageY).a,
+					targetPixels->getColor(u, v).a,
 					0.0f, maxTargetAlpha);
 
 				// A面の不透明度に必要な、列内の密度の合計。
@@ -1095,16 +1744,15 @@ void ofApp::generateVolume() {
 			static_cast<std::size_t>(volumeDepth) * volumeWidth);
 
 		for (int y = 0; y < volumeHeight; ++y) {
-			const int imageY = height - 1 - y;
 
 			for (int x = 0; x < volumeWidth; ++x) {
 				targetAlpha.front[grid.frontIndex(x, y)] = ofClamp(
-					frontPixels.getColor(x, imageY).a, 0.0f, 1.0f);
+					frontPixels.getColor(x, y).a, 0.0f, 1.0f);
 			}
 
 			for (int z = 0; z < volumeDepth; ++z) {
 				targetAlpha.side[grid.sideIndex(z, y)] = ofClamp(
-					sidePixels.getColor(width - 1 - z, imageY).a, 0.0f, 1.0f);
+					sidePixels.getColor(z, y).a, 0.0f, 1.0f);
 			}
 		}
 
@@ -1180,6 +1828,17 @@ void ofApp::generateVolume() {
 	glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 	glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
 
+	// 現在の画像読み取り時のアライメントを保存
+	GLint previousUnpackAlignment = 0;
+	glGetIntegerv(GL_UNPACK_ALIGNMENT, &previousUnpackAlignment);
+
+	ofLogNotice("cloudModeling")
+		<< "GL_UNPACK_ALIGNMENT: "
+		<< previousUnpackAlignment;
+
+	// 密度配列はfloat型が隙間なく並んでいる
+	glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+
 	// 密度の並びをX・Y・Zの順でGPUへ渡す。密度補正の値は1を超え得るため、浮動小数の形式で保持する。
 	glTexImage3D(
 		GL_TEXTURE_3D,
@@ -1192,6 +1851,9 @@ void ofApp::generateVolume() {
 		GL_LUMINANCE,
 		GL_FLOAT,
 		volumeDensity.data());
+
+	// 元のアライメントに戻す
+	glPixelStorei(GL_UNPACK_ALIGNMENT, previousUnpackAlignment);
 
 	// 3Dテクスチャのwidthを記録
 	// ちゃんとテクスチャが生成されたかを確認するために使う
@@ -1273,15 +1935,16 @@ void ofApp::drawVolume() {
 		"inverseViewProjection",
 		inverseViewProjection);
 
-	// 密度場が存在する範囲
-	// テクスチャが覆うワールド座標の端を指定する。XとZはキャンバス幅、Yはキャンバス高さに対応する。
-	const float halfWidth = canvasSettings.width * 0.5f;
-	const float halfHeight = canvasSettings.height * 0.5f;
+	// 密度場が存在する直方体の各軸の半分の長さ
+	const float halfWidth = volumeWidth * 0.5f;
+	const float halfHeight = volumeHeight * 0.5f;
+	const float halfDepth = volumeDepth * 0.5f;
 
 	volumeShader.setUniform3f(
-		"boxMin", -halfWidth, -halfHeight, -halfWidth);
+		"boxMin", -halfWidth, -halfHeight, -halfDepth);
+
 	volumeShader.setUniform3f(
-		"boxMax", halfWidth, halfHeight, halfWidth);
+		"boxMax", halfWidth, halfHeight, halfDepth);
 
 	// レイのサンプリング間隔
 	volumeShader.setUniform1f("stepSize", volumeStep);
