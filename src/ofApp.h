@@ -109,6 +109,18 @@ class ofApp : public ofBaseApp{
 		// Layer4の画像を直方体の3面に転写して保存
 		void exportGuideFaces();
 
+		// 見切れた輪郭を点対称に複製して補完し、余白を削除する
+		ofPixels restoreFaceContour(
+			ofPixels source,
+			bool flipX,
+			bool flipY) const;
+
+		// 3枚の画像の各軸の寸法を一致させる
+		void alignFaceSizes(
+			ofPixels & faceX,
+			ofPixels & faceY,
+			ofPixels & faceZ) const;
+
 		// 直方体の1面を長方形の画像に変換
 		ofPixels extractGuideFace(
 			const ofFloatPixels & source,
